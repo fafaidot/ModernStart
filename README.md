@@ -53,14 +53,6 @@ ModernStart styles classic Win32 right-click context menus with Windows 11 Acryl
 - **Backup & restore:** Export your entire configuration to an `.ini` file or import it on another PC from the **System** tab.
 - **Safe by design:** Hold `Esc` while ModernStart attaches to bypass loading and fall back to stock Windows. A built-in CrashGuard also detects unclean starts and skips loading automatically if Explorer crashes twice within 15 seconds.
 
-## Quick Start
-
-**Requirements:** Windows 11 (64-bit). No external runtimes (.NET, VC++ Redistributable, or Electron) are required.
-
-1. Download the latest installer (`ModernStartSetup.exe`) from the [Releases page](https://github.com/fafaidot/ModernStart/releases/latest).
-2. Run `ModernStartSetup.exe` — it installs to `%LocalAppData%\Programs\ModernStart`, registers the logon background service, and attaches automatically.
-3. Open **ModernStart** from your Start menu (or right-click the taskbar / Start button → **Properties**) to pick a preset or customize your layout.
-
 ## FAQ & Known Limitations
 
 - **Does ModernStart run on Windows 10, macOS, or Linux?** No. ModernStart is built specifically for Windows 11's XAML taskbar, DirectComposition, and DWM Acrylic/Mica APIs.
