@@ -61,20 +61,6 @@ ModernStart styles classic Win32 right-click context menus with Windows 11 Acryl
 2. Run `ModernStartSetup.exe` — it installs to `%LocalAppData%\Programs\ModernStart`, registers the logon background service, and attaches automatically.
 3. Open **ModernStart** from your Start menu (or right-click the taskbar / Start button → **Properties**) to pick a preset or customize your layout.
 
-## Default Shortcuts
-
-| Shortcut | Action |
-| --- | --- |
-| `Win` / `Ctrl+Esc` | Open or close ModernStart |
-| `Tab` / `Right` | Accept inline autocomplete suggestion |
-| `Up` / `Down` | Navigate search results |
-| `Enter` | Launch selected app, setting, or folder |
-| `Ctrl+Shift+Enter` | Run selected item as administrator |
-| `Right-click` / `Shift+F10` | Open item context menu (`Open`, `Run as admin`, `Open file location`, `Properties`) |
-| `Ctrl+,` | Open ModernStart Settings |
-| `Mouse wheel` on taskbar | Adjust system volume (when enabled) |
-| `Esc` (hold at startup) | Bypass Explorer hook and use stock Windows Start |
-
 ## FAQ & Known Limitations
 
 - **Does ModernStart run on Windows 10, macOS, or Linux?** No. ModernStart is built specifically for Windows 11's XAML taskbar, DirectComposition, and DWM Acrylic/Mica APIs.
