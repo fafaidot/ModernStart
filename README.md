@@ -4,6 +4,11 @@
 
 <h1 align="center">ModernStart</h1>
 
+<p align="center">
+  <a href="https://fafaidot.github.io/ModernStart/">Website</a> &middot;
+  <a href="https://github.com/fafaidot/ModernStart/releases/latest">Download v1.0.0</a>
+</p>
+
 ModernStart is a native Windows 11 shell enhancement that adds a frosted-glass Start menu, a customizable floating taskbar, and styled context menus.
 
 Replace the stock Start menu with an instant launcher, turn the taskbar into a compact floating pill that smoothly expands when you maximize a window, and configure everything live from a built-in obsidian settings app with zero background bloat.
