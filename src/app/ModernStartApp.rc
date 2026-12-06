@@ -1,0 +1,10 @@
+#include "common/AppResources.h"
+
+#define NSM_FILE_DESCRIPTION "ModernStart Settings & Background Service"
+#define NSM_INTERNAL_NAME "ModernStart"
+#define NSM_ORIGINAL_FILENAME "ModernStart.exe"
+#define NSM_FILE_TYPE VFT_APP
+#include "common/Version.rc"
+
+IDI_APP_ICON  ICON    "../../assets/modernstart.ico"
+IDR_LOGO_PNG  RCDATA  "../../assets/logo.png"

@@ -1,0 +1,34 @@
+# Build outputs
+build/
+out/
+bin/
+obj/
+
+# Visual Studio / CMake caches
+.vs/
+CMakeCache.txt
+CMakeFiles/
+*.vcxproj.user
+*.suo
+*.sln.docstates
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.VC.opendb
+
+# Compiled binaries & debug symbols
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.res
+*.tlog
+*.log
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+desktop.ini

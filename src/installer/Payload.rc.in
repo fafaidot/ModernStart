@@ -1,0 +1,16 @@
+#include "ResourceIds.h"
+#include "common/AppResources.h"
+
+#define NSM_FILE_DESCRIPTION "ModernStart Setup Installer"
+#define NSM_INTERNAL_NAME "ModernStartSetup"
+#define NSM_ORIGINAL_FILENAME "ModernStartSetup.exe"
+#define NSM_FILE_TYPE VFT_APP
+#include "common/Version.rc"
+
+IDI_APP_ICON            ICON    "@CMAKE_SOURCE_DIR@/assets/modernstart.ico"
+IDR_LOGO_PNG            RCDATA  "@CMAKE_SOURCE_DIR@/assets/logo.png"
+
+IDR_PAYLOAD_APP_EXE     RCDATA "@MODERNSTART_PAYLOAD_DIR@/ModernStart.exe"
+IDR_PAYLOAD_SHELL_DLL   RCDATA "@MODERNSTART_PAYLOAD_DIR@/ModernStartShell.dll"
+IDR_PAYLOAD_TAP_DLL     RCDATA "@MODERNSTART_PAYLOAD_DIR@/ModernStartTap.dll"
+IDR_PAYLOAD_LOADER_EXE  RCDATA "@MODERNSTART_PAYLOAD_DIR@/ModernStartLoader.exe"

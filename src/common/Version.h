@@ -1,0 +1,28 @@
+#pragma once
+
+#define NSM_VERSION_MAJOR 1
+#define NSM_VERSION_MINOR 0
+#define NSM_VERSION_PATCH 0
+#define NSM_VERSION_BUILD 0
+
+#define NSM_STRINGIFY_IMPL(x) #x
+#define NSM_STRINGIFY(x) NSM_STRINGIFY_IMPL(x)
+#define NSM_WSTRINGIFY_IMPL(x) L## #x
+#define NSM_WSTRINGIFY(x) NSM_WSTRINGIFY_IMPL(x)
+
+#define NSM_VERSION_CSV NSM_VERSION_MAJOR, NSM_VERSION_MINOR, NSM_VERSION_PATCH, NSM_VERSION_BUILD
+#define NSM_VERSION_STR \
+    NSM_STRINGIFY(NSM_VERSION_MAJOR) "." NSM_STRINGIFY(NSM_VERSION_MINOR) "." NSM_STRINGIFY(NSM_VERSION_PATCH)
+#define NSM_VERSION_WSTR \
+    NSM_WSTRINGIFY(NSM_VERSION_MAJOR) L"." NSM_WSTRINGIFY(NSM_VERSION_MINOR) L"." NSM_WSTRINGIFY(NSM_VERSION_PATCH)
+#define NSM_VERSION_FULL_WSTR L"v" NSM_VERSION_WSTR
+
+#ifndef RC_INVOKED
+namespace nsm {
+inline constexpr int kVersionMajor = NSM_VERSION_MAJOR;
+inline constexpr int kVersionMinor = NSM_VERSION_MINOR;
+inline constexpr int kVersionPatch = NSM_VERSION_PATCH;
+inline constexpr wchar_t kVersionWstr[] = NSM_VERSION_WSTR;
+inline constexpr wchar_t kVersionLabelWstr[] = NSM_VERSION_FULL_WSTR;
+} // namespace nsm
+#endif

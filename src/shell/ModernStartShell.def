@@ -1,0 +1,5 @@
+LIBRARY ModernStartShell
+EXPORTS
+    StartMenu_Initialize
+    StartMenu_Shutdown
+    StartMenu_RunStandalone

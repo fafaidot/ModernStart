@@ -1,0 +1,6 @@
+#pragma once
+
+#define IDR_PAYLOAD_APP_EXE     101
+#define IDR_PAYLOAD_SHELL_DLL   102
+#define IDR_PAYLOAD_TAP_DLL     103
+#define IDR_PAYLOAD_LOADER_EXE  104

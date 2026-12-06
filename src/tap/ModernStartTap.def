@@ -1,0 +1,6 @@
+LIBRARY ModernStartTap
+EXPORTS
+    DllGetClassObject           PRIVATE
+    Tap_AttachHost              @1
+    Tap_UnadviseOnXamlThread    @2
+    Tap_DetachHost              @3
