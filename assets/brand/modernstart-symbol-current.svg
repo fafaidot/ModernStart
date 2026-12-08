@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">ModernStart — Launch Tile Symbol (CurrentColor)</title>
+  <g id="symbol" fill="currentColor">
+    <path d="M 60 56 H 114 C 120.6 56 126 61.4 126 68 V 118 C 126 124.6 131.4 130 138 130 H 188 C 194.6 130 200 135.4 200 142 V 196 C 200 215.9 183.9 232 164 232 H 60 C 40.1 232 24 215.9 24 196 V 92 C 24 72.1 40.1 56 60 56 Z"/>
+    <rect x="148" y="24" width="84" height="84" rx="24"/>
+  </g>
+</svg>
