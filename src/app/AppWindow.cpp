@@ -1106,27 +1106,52 @@ void AppWindow::Render() {
     br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
     d2dCtx_->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), br.Get());
 
-    // 2. Top Header Chrome (Brand wordmark + version on left, native window buttons on right)
+    // 2. Top Header Chrome (Launch Tile logo + Brand wordmark + version on left, native window buttons on right)
     const float padX = std::clamp(W * 0.04f, 20.0f, 56.0f);
     const float contentW = std::max(320.0f, W - padX * 2.0f);
     const float contentX = (W - contentW) * 0.5f;
 
+    // Crisp vector Launch Tile symbol (20x20 dip on 256u grid)
+    const float icoSz = 20.0f;
+    const float icoS = icoSz / 256.0f;
+    const float icoX = contentX;
+    const float icoY = kTitleDragHDip * 0.5f - icoSz * 0.5f + 1.0f;
+    br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.96f));
+    d2dCtx_->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(icoX + 24.0f * icoS, icoY + 56.0f * icoS,
+                                      icoX + 200.0f * icoS, icoY + 232.0f * icoS),
+                          36.0f * icoS, 36.0f * icoS),
+        br.Get());
+    br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
+    d2dCtx_->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(icoX + 124.0f * icoS, icoY + 48.0f * icoS,
+                                      icoX + 208.0f * icoS, icoY + 132.0f * icoS),
+                          14.0f * icoS, 14.0f * icoS),
+        br.Get());
+    br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.96f));
+    d2dCtx_->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(icoX + 148.0f * icoS, icoY + 24.0f * icoS,
+                                      icoX + 232.0f * icoS, icoY + 108.0f * icoS),
+                          24.0f * icoS, 24.0f * icoS),
+        br.Get());
+
+    const float wordmarkX = icoX + icoSz + 9.0f;
     ID2D1Bitmap1* logoBmp = logoWhiteBmp_.Get();
-    float logoRightX = contentX;
+    float logoRightX = wordmarkX;
     if (logoBmp) {
         const D2D1_SIZE_F sz = logoBmp->GetSize();
         const float maxW = 148.0f;
         const float drawH = (sz.width > 0.0f) ? std::min(17.0f, maxW * (sz.height / sz.width)) : 16.0f;
         const float drawW = (sz.height > 0.0f) ? (drawH * (sz.width / sz.height)) : maxW;
         const float ly = kTitleDragHDip * 0.5f - drawH * 0.5f + 1.0f;
-        d2dCtx_->DrawBitmap(logoBmp, D2D1::RectF(contentX, ly, contentX + drawW, ly + drawH),
+        d2dCtx_->DrawBitmap(logoBmp, D2D1::RectF(wordmarkX, ly, wordmarkX + drawW, ly + drawH),
                             0.95f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-        logoRightX = contentX + drawW + 10.0f;
+        logoRightX = wordmarkX + drawW + 10.0f;
     } else {
         br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.96f));
         d2dCtx_->DrawTextW(L"modernstart", 11, fmtBrand_.Get(),
-                           D2D1::RectF(contentX, 6.0f, contentX + 150.0f, kTitleDragHDip), br.Get());
-        logoRightX = contentX + 128.0f;
+                           D2D1::RectF(wordmarkX, 6.0f, wordmarkX + 150.0f, kTitleDragHDip), br.Get());
+        logoRightX = wordmarkX + 128.0f;
     }
 
     br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.72f));
