@@ -1,11 +1,14 @@
 #include "common/Protocol.h"
 #include "shell/ContextMenuStyler.h"
+#include "shell/DesktopWidgets.h"
 #include "shell/ExplorerHook.h"
 #include "shell/MenuWindow.h"
 #include "shell/TaskbarManager.h"
+#include "shell/WidgetWindow.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <string>
 
@@ -118,6 +121,42 @@ DWORD WINAPI ShellHostThreadProc(LPVOID param) {
     nsm::ContextMenuStyler ctxStyler;
     ctxStyler.Initialize(g_selfModule, inExplorer, menu.Config(), ctxCfg);
 
+    nsm::WidgetConfig wdgCfg;
+    wdgCfg.LoadFromRegistry();
+    std::vector<std::unique_ptr<nsm::WidgetWindow>> appBars;
+    auto syncAppBars = [&](int targetCount, bool reloadExisting) {
+        targetCount = std::clamp(targetCount, 1, 8);
+        while (static_cast<int>(appBars.size()) > targetCount) {
+            appBars.back()->Destroy();
+            appBars.pop_back();
+        }
+        if (reloadExisting) {
+            for (auto& bar : appBars) {
+                bar->ReloadConfig();
+            }
+        }
+        while (static_cast<int>(appBars.size()) < targetCount) {
+            const int idx = static_cast<int>(appBars.size());
+            auto bar = std::make_unique<nsm::WidgetWindow>();
+            if (bar->Create(g_selfModule, menu.Indexer(), idx)) {
+                appBars.push_back(std::move(bar));
+            } else {
+                break;
+            }
+        }
+    };
+    syncAppBars(wdgCfg.appBarCount, false);
+    menu.SetWidgetNotifyCallback([&appBars](UINT msg, WPARAM wp, LPARAM lp) {
+        for (auto& bar : appBars) {
+            if (bar && bar->Hwnd() && IsWindow(bar->Hwnd())) {
+                PostMessageW(bar->Hwnd(), msg, wp, lp);
+            }
+        }
+    });
+
+    nsm::DesktopWidgets desktopWidgets;
+    desktopWidgets.Create(g_selfModule);
+
     nsm::ExplorerHook hooks;
     hooks.SetStartMenuEnabled(menu.Config().enabled);
     hooks.SetScrollVolumeEnabled(taskbar.Config().scrollVolume);
@@ -195,6 +234,11 @@ DWORD WINAPI ShellHostThreadProc(LPVOID param) {
             freshTb.LoadFromRegistry();
             taskbar.ApplyConfig(freshTb, false, applyOs);
             hooks.SetScrollVolumeEnabled(freshTb.scrollVolume);
+
+            nsm::WidgetConfig freshWdg;
+            freshWdg.LoadFromRegistry();
+            syncAppBars(freshWdg.appBarCount, true);
+            desktopWidgets.ReloadConfig();
         }
 
         MSG msg{};
@@ -209,6 +253,12 @@ DWORD WINAPI ShellHostThreadProc(LPVOID param) {
     }
 
     hooks.Uninstall();
+    desktopWidgets.Destroy();
+    menu.SetWidgetNotifyCallback({});
+    for (auto& bar : appBars) {
+        if (bar) bar->Destroy();
+    }
+    appBars.clear();
     ctxStyler.Shutdown();
     taskbar.Shutdown();
     menu.SetTaskbarManager(nullptr);

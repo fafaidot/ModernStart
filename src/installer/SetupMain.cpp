@@ -476,6 +476,7 @@ private:
             ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_APP_EXE, installDir + L"\\" + kModernStartExeName);
             ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_SHELL_DLL, installDir + L"\\" + kDllName);
             ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_TAP_DLL, installDir + L"\\" + kTapDllName);
+            ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_DWM_DLL, installDir + L"\\" + kDwmDllName);
             ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_LOADER_EXE, installDir + L"\\" + kLoaderExeName);
 
             // Copy this installer as Uninstall.exe so Windows Settings -> Installed Apps opens the GUI uninstaller
@@ -1080,6 +1081,7 @@ int RunSilentInstall(HINSTANCE hInst) {
     ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_APP_EXE, installDir + L"\\" + kModernStartExeName);
     ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_SHELL_DLL, installDir + L"\\" + kDllName);
     ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_TAP_DLL, installDir + L"\\" + kTapDllName);
+    ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_DWM_DLL, installDir + L"\\" + kDwmDllName);
     ok = ok && ExtractResourceToFile(hInst, IDR_PAYLOAD_LOADER_EXE, installDir + L"\\" + kLoaderExeName);
     if (!ok) return 1;
 

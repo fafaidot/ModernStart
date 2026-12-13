@@ -34,6 +34,14 @@ constexpr float kContextRowHeightDip = 34.0f;
 constexpr float kContextPadDip = 6.0f;
 constexpr float kMaxContextHeightDip = 256.0f;
 
+constexpr float kVolumeOsdWidthDip = 312.0f;
+constexpr float kVolumeOsdCollapsedHeightDip = 46.0f;
+constexpr float kVolumeOsdMaxHeightDip = 460.0f;
+constexpr float kVolumeTrackLeftDip = 44.0f;
+constexpr float kVolumeTrackRightDip = 228.0f;
+constexpr float kVolumeExpandBtnLeftDip = 272.0f;
+constexpr double kVolumeOsdHoldSec = 1.85;
+
 constexpr float kPropsWidthDip = 368.0f;
 constexpr float kPropsHeightDip = 612.0f;
 
@@ -264,7 +272,7 @@ void MenuWindow::SetHighResTimer(bool enable) {
 
 MenuWindow::ThemePalette MenuWindow::GetPalette() const {
     ThemePalette p;
-    switch (config_.theme) {
+    switch (MenuConfig::ResolveAutoTheme(config_.theme, config_.autoTheme)) {
     case ThemePreset::Charcoal:
         p = ThemePalette{false, 26, 26, 28, 238, 238, 240, 255, 255, 255, 156, 156, 162, 0, 103, 192, 255};
         break;
@@ -278,7 +286,7 @@ MenuWindow::ThemePalette MenuWindow::GetPalette() const {
         p = ThemePalette{false, 18, 22, 38, 236, 238, 250, 255, 255, 255, 148, 154, 182, 99, 102, 241, 255};
         break;
     case ThemePreset::Light:
-        p = ThemePalette{true, 244, 244, 248, 28, 28, 32, 12, 12, 14, 94, 94, 102, 0, 103, 192, 0};
+        p = ThemePalette{true, 250, 250, 252, 18, 20, 24, 0, 0, 0, 92, 96, 106, 0, 103, 192, 0};
         break;
     }
     return p;
@@ -327,6 +335,15 @@ bool MenuWindow::Create(HINSTANCE hInstance, bool standaloneMode) {
     rwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     rwc.lpszClassName = kPropertiesWindowClass;
     RegisterClassExW(&rwc);
+
+    WNDCLASSEXW vwc{};
+    vwc.cbSize = sizeof(vwc);
+    vwc.style = CS_HREDRAW | CS_VREDRAW;
+    vwc.lpfnWndProc = &MenuWindow::VolumeWndProc;
+    vwc.hInstance = hInstance_;
+    vwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    vwc.lpszClassName = kVolumeWindowClass;
+    RegisterClassExW(&vwc);
 
     const DWORD winStyle = compHost_.IsAvailable() ? WS_POPUP : (WS_POPUP | WS_THICKFRAME);
 
@@ -397,6 +414,22 @@ bool MenuWindow::Create(HINSTANCE hInstance, bool standaloneMode) {
                     propsSwapChain_, propsCompTarget_, propsCompVisual_, propsEffectGroup_, propsSlot_, propsTargetBitmap_);
     }
 
+    volumeDpi_ = dpi_;
+    volumeHwnd_ = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE,
+        kVolumeWindowClass,
+        L"ModernStartVolume",
+        WS_POPUP,
+        0, 0, ToPx(kVolumeOsdWidthDip, volumeDpi_), ToPx(kVolumeOsdMaxHeightDip, volumeDpi_),
+        hwnd_, nullptr, hInstance_, this);
+
+    if (volumeHwnd_) {
+        ApplyWindowAttributes(volumeHwnd_);
+        const float volRad = std::min(16.0f, std::max(10.0f, config_.windowRadiusDip));
+        InitSurface(volumeHwnd_, ToPx(kVolumeOsdWidthDip, volumeDpi_), ToPx(kVolumeOsdMaxHeightDip, volumeDpi_), volRad,
+                    volumeSwapChain_, volumeCompTarget_, volumeCompVisual_, volumeEffectGroup_, volumeSlot_, volumeTargetBitmap_);
+    }
+
     curHeightDip_ = config_.pillHeightDip;
     startHeightDip_ = config_.pillHeightDip;
     targetHeightDip_ = config_.pillHeightDip;
@@ -421,7 +454,12 @@ void MenuWindow::Destroy() {
     powerPhase_ = AnimPhase::Hidden;
     contextPhase_ = AnimPhase::Hidden;
     propsPhase_ = AnimPhase::Hidden;
+    volumePhase_ = AnimPhase::Hidden;
 
+    if (volumeHwnd_) {
+        DestroyWindow(volumeHwnd_);
+        volumeHwnd_ = nullptr;
+    }
     if (propertiesHwnd_) {
         DestroyWindow(propertiesHwnd_);
         propertiesHwnd_ = nullptr;
@@ -448,6 +486,7 @@ void MenuWindow::Destroy() {
         UnregisterClassW(kPowerWindowClass, hInstance_);
         UnregisterClassW(kContextWindowClass, hInstance_);
         UnregisterClassW(kPropertiesWindowClass, hInstance_);
+        UnregisterClassW(kVolumeWindowClass, hInstance_);
     }
 }
 
@@ -679,6 +718,13 @@ void MenuWindow::DiscardGraphicsResources() {
     propsCompTarget_.Reset();
     propsSwapChain_.Reset();
 
+    volumeSlot_.reset();
+    volumeTargetBitmap_.Reset();
+    volumeEffectGroup_.Reset();
+    volumeCompVisual_.Reset();
+    volumeCompTarget_.Reset();
+    volumeSwapChain_.Reset();
+
     compHost_.Shutdown();
     dcompDevice_.Reset();
     d2dCtx_.Reset();
@@ -781,6 +827,7 @@ void MenuWindow::ApplyAttributesToAllWindows() {
     ApplyWindowAttributes(powerHwnd_);
     ApplyWindowAttributes(contextHwnd_);
     ApplyWindowAttributes(propertiesHwnd_);
+    ApplyWindowAttributes(volumeHwnd_);
 }
 
 TaskbarConfig MenuWindow::ActiveTaskbarConfig() const {
@@ -1652,6 +1699,110 @@ void MenuWindow::StepAnimations() {
         }
     }
 
+    // 5b. Custom Volume OSD animation, height morph & auto-dismiss
+    bool needVolumeRender = false;
+    bool needVolumePos = false;
+    if (volumePhase_ == AnimPhase::Opening) {
+        const float rawT = static_cast<float>((now - volumePhaseStart_) / 0.16);
+        const float ease = EaseInOutCubic(rawT);
+        volumeFade_ = ease;
+        volumeSlideYDip_ = (1.0f - ease) * 10.0f;
+        needVolumePos = true;
+        needVolumeRender = true;
+        if (rawT >= 1.0f) {
+            volumePhase_ = AnimPhase::Open;
+            volumeFade_ = 1.0f;
+            volumeSlideYDip_ = 0.0f;
+        } else {
+            anyActiveMotion = true;
+        }
+    } else if (volumePhase_ == AnimPhase::Open) {
+        if (!volumeExpanded_ && !volumeHovered_ && volumeDragTarget_ < 0 &&
+            (now - volumeLastActivitySec_) >= kVolumeOsdHoldSec) {
+            volumePhase_ = AnimPhase::Closing;
+            volumePhaseStart_ = now;
+            anyActiveMotion = true;
+        }
+    } else if (volumePhase_ == AnimPhase::Closing) {
+        const float rawT = static_cast<float>((now - volumePhaseStart_) / 0.15);
+        const float ease = EaseInOutCubic(rawT);
+        volumeFade_ = 1.0f - ease;
+        volumeSlideYDip_ = ease * 10.0f;
+        needVolumePos = true;
+        needVolumeRender = true;
+        if (rawT >= 1.0f) {
+            volumePhase_ = AnimPhase::Hidden;
+            volumeFade_ = 0.0f;
+            volumeExpanded_ = false;
+            volumeHovered_ = false;
+            volumeDragTarget_ = -1;
+            volumeCurHeightDip_ = kVolumeOsdCollapsedHeightDip;
+            volumeTargetHeightDip_ = kVolumeOsdCollapsedHeightDip;
+            volumeExpandBlend_ = 0.0f;
+            if (volumeHwnd_) ShowWindow(volumeHwnd_, SW_HIDE);
+        } else {
+            anyActiveMotion = true;
+        }
+    }
+
+    if (volumePhase_ != AnimPhase::Hidden) {
+        const float hDiff = volumeTargetHeightDip_ - volumeCurHeightDip_;
+        if (std::abs(hDiff) > 0.35f) {
+            volumeCurHeightDip_ += hDiff * std::min(1.0f, dt * 18.0f);
+            needVolumePos = true;
+            needVolumeRender = true;
+            anyActiveMotion = true;
+        } else if (volumeCurHeightDip_ != volumeTargetHeightDip_) {
+            volumeCurHeightDip_ = volumeTargetHeightDip_;
+            needVolumePos = true;
+            needVolumeRender = true;
+        }
+
+        const float expTarget = volumeExpanded_ ? 1.0f : 0.0f;
+        const float expDiff = expTarget - volumeExpandBlend_;
+        if (std::abs(expDiff) > 0.005f) {
+            volumeExpandBlend_ += expDiff * std::min(1.0f, dt * 16.0f);
+            needVolumeRender = true;
+            anyActiveMotion = true;
+        } else if (volumeExpandBlend_ != expTarget) {
+            volumeExpandBlend_ = expTarget;
+            needVolumeRender = true;
+        }
+
+        const float diff = volumeTargetLevel_ - volumeDisplayLevel_;
+        if (std::abs(diff) > 0.002f) {
+            volumeDisplayLevel_ += diff * std::min(1.0f, dt * 24.0f);
+            needVolumeRender = true;
+            anyActiveMotion = true;
+        } else if (volumeDisplayLevel_ != volumeTargetLevel_) {
+            volumeDisplayLevel_ = volumeTargetLevel_;
+            needVolumeRender = true;
+        }
+
+        for (auto& s : volumeSessions_) {
+            const float sd = s.volume - s.displayVolume;
+            if (std::abs(sd) > 0.002f) {
+                s.displayVolume += sd * std::min(1.0f, dt * 24.0f);
+                needVolumeRender = true;
+                anyActiveMotion = true;
+            } else if (s.displayVolume != s.volume) {
+                s.displayVolume = s.volume;
+                needVolumeRender = true;
+            }
+        }
+
+        if (needVolumePos) {
+            const float volRad = std::min(16.0f, std::max(10.0f, config_.windowRadiusDip));
+            SyncSlotGeometry(volumeSlot_.get(), volumeEffectGroup_.Get(),
+                             kVolumeOsdWidthDip, volumeCurHeightDip_, volRad, volumeFade_);
+            needDcompCommit = true;
+            PositionVolumeWindow();
+        }
+        if (volumePhase_ == AnimPhase::Open && !volumeExpanded_) {
+            anyActiveMotion = true;
+        }
+    }
+
     if (needDcompCommit && dcompDevice_) {
         dcompDevice_->Commit();
     }
@@ -1667,10 +1818,12 @@ void MenuWindow::StepAnimations() {
     if (needPowerRender && powerPhase_ != AnimPhase::Hidden) RenderPowerPopup();
     if (needContextRender && contextPhase_ != AnimPhase::Hidden) RenderContextPopup();
     if (needPropsRender && propsPhase_ != AnimPhase::Hidden) RenderPropertiesPopup();
+    if (needVolumeRender && volumePhase_ != AnimPhase::Hidden) RenderVolumeOsd();
 
     SetHighResTimer(anyActiveMotion);
     if (mainPhase_ == AnimPhase::Hidden && propsPhase_ == AnimPhase::Hidden &&
-        powerPhase_ == AnimPhase::Hidden && contextPhase_ == AnimPhase::Hidden) {
+        powerPhase_ == AnimPhase::Hidden && contextPhase_ == AnimPhase::Hidden &&
+        volumePhase_ == AnimPhase::Hidden) {
         StopAnimTimerIfIdle();
     } else {
         const UINT desiredMs = anyActiveMotion ? kActiveAnimMs : kIdleCaretMs;
@@ -1726,7 +1879,9 @@ void MenuWindow::RenderMain() {
     const float itemRadius = ConcentricRadius(winRadius, kOuterMarginDip, 18.0f);
     const float effectiveWash = (config_.backdrop == BackdropStyle::Solid)
                                     ? std::max(0.94f, config_.tintOpacity)
-                                    : config_.tintOpacity;
+                                    : (pal.isLight && config_.backdrop != BackdropStyle::Clear
+                                           ? std::max(0.76f, config_.tintOpacity)
+                                           : config_.tintOpacity);
 
     d2dCtx_->SetTarget(mainTargetBitmap_.Get());
     d2dCtx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
@@ -1799,10 +1954,13 @@ void MenuWindow::RenderMain() {
                     kOuterMarginDip, selTop, m.width - kOuterMarginDip, selTop + selectorHeightDip_);
                 Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> selBg;
                 Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> selBorder;
-                const float cardFillA = pal.isLight ? 0.065f : 0.085f;
-                const float cardRimA = pal.isLight ? 0.11f : 0.095f;
-                d2dCtx_->CreateSolidColorBrush(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, cardFillA * drawerAlpha), &selBg);
-                d2dCtx_->CreateSolidColorBrush(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, cardRimA * drawerAlpha), &selBorder);
+                if (pal.isLight) {
+                    d2dCtx_->CreateSolidColorBrush(Rgba(255, 255, 255, 0.72f * drawerAlpha), &selBg);
+                    d2dCtx_->CreateSolidColorBrush(Rgba(0, 0, 0, 0.08f * drawerAlpha), &selBorder);
+                } else {
+                    d2dCtx_->CreateSolidColorBrush(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.085f * drawerAlpha), &selBg);
+                    d2dCtx_->CreateSolidColorBrush(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.095f * drawerAlpha), &selBorder);
+                }
                 d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(selRect, itemRadius, itemRadius), selBg.Get());
                 d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(selRect, itemRadius, itemRadius), selBorder.Get(), 1.0f);
             }
@@ -1829,7 +1987,10 @@ void MenuWindow::RenderMain() {
                 if ((hoverAmt > 0.01f && !isSelected) || (i == 0 && !isSelected)) {
                     const float bgAlpha = (i == 0) ? std::max(0.03f, hoverAmt * 0.06f) : (hoverAmt * 0.06f);
                     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> rowBg;
-                    d2dCtx_->CreateSolidColorBrush(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, bgAlpha * itemAlpha), &rowBg);
+                    const D2D1_COLOR_F rowCol = pal.isLight
+                        ? Rgba(255, 255, 255, std::min(0.65f, bgAlpha * 6.5f) * itemAlpha)
+                        : Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, bgAlpha * itemAlpha);
+                    d2dCtx_->CreateSolidColorBrush(rowCol, &rowBg);
                     d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(r, itemRadius, itemRadius), rowBg.Get());
                 }
 
@@ -2197,7 +2358,9 @@ void MenuWindow::RenderPowerPopup() {
     const float w = kPowerMenuWidthDip;
     const float h = kPowerPadDip * 2 + kPowerRowHeightDip * static_cast<float>(std::size(kPowerItems));
     const float globalAlpha = std::clamp(powerFade_, 0.0f, 1.0f);
-    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid) ? 0.96f : std::max(0.48f, config_.tintOpacity);
+    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid)
+                                    ? 0.96f
+                                    : std::max(pal.isLight ? 0.76f : 0.48f, config_.tintOpacity);
     const float winR = std::min(config_.windowRadiusDip, 14.0f);
     const float itemR = ConcentricRadius(winR, kPowerPadDip);
 
@@ -2262,7 +2425,9 @@ void MenuWindow::RenderContextPopup() {
     const float w = kContextMenuWidthDip;
     const float h = kContextPadDip * 2 + kContextRowHeightDip * static_cast<float>(contextItems_.size());
     const float globalAlpha = std::clamp(contextFade_, 0.0f, 1.0f);
-    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid) ? 0.96f : std::max(0.50f, config_.tintOpacity);
+    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid)
+                                    ? 0.96f
+                                    : std::max(pal.isLight ? 0.76f : 0.50f, config_.tintOpacity);
     const float winR = std::min(config_.windowRadiusDip, 14.0f);
     const float itemR = ConcentricRadius(winR, kContextPadDip);
 
@@ -2331,7 +2496,9 @@ void MenuWindow::RenderPropertiesPopup() {
     const float w = kPropsWidthDip;
     const float h = kPropsHeightDip;
     const float globalAlpha = std::clamp(propsFade_, 0.0f, 1.0f);
-    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid) ? 0.96f : std::max(0.55f, config_.tintOpacity);
+    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid)
+                                    ? 0.96f
+                                    : std::max(pal.isLight ? 0.76f : 0.55f, config_.tintOpacity);
     const float winR = std::min(config_.windowRadiusDip, 14.0f);
     const float btnR = ConcentricRadius(winR, 8.0f, 6.0f);
 
@@ -3148,12 +3315,25 @@ void MenuWindow::DrawContextGlyph(ID2D1DeviceContext* dc, ContextAction action, 
         break;
 
     case ContextAction::OpenProperties:
+    case ContextAction::OpenTaskbarEditor:
         DrawSettingsGear(dc, center, 4.8f, brush);
         break;
 
-    case ContextAction::OpenTaskbarEditor:
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(center.x - 5.2f, center.y - 4.0f, center.x + 5.2f, center.y + 4.0f), 1.5f, 1.5f), brush, 1.2f);
-        dc->DrawLine(D2D1::Point2F(center.x - 4.5f, center.y + 1.5f), D2D1::Point2F(center.x + 4.5f, center.y + 1.5f), brush, 1.4f);
+    case ContextAction::OpenTaskManager:
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(center.x - 5.2f, center.y - 4.2f, center.x + 5.2f, center.y + 4.2f), 1.5f, 1.5f), brush, 1.2f);
+        dc->DrawLine(D2D1::Point2F(center.x - 4.2f, center.y + 0.5f), D2D1::Point2F(center.x - 2.0f, center.y + 0.5f), brush, 1.2f);
+        dc->DrawLine(D2D1::Point2F(center.x - 2.0f, center.y + 0.5f), D2D1::Point2F(center.x - 0.6f, center.y - 2.6f), brush, 1.2f);
+        dc->DrawLine(D2D1::Point2F(center.x - 0.6f, center.y - 2.6f), D2D1::Point2F(center.x + 1.0f, center.y + 2.4f), brush, 1.2f);
+        dc->DrawLine(D2D1::Point2F(center.x + 1.0f, center.y + 2.4f), D2D1::Point2F(center.x + 2.4f, center.y + 0.5f), brush, 1.2f);
+        dc->DrawLine(D2D1::Point2F(center.x + 2.4f, center.y + 0.5f), D2D1::Point2F(center.x + 4.2f, center.y + 0.5f), brush, 1.2f);
+        break;
+
+    case ContextAction::OpenWindowsTaskbarSettings:
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(center.x - 5.2f, center.y - 4.2f, center.x + 5.2f, center.y + 4.2f), 1.5f, 1.5f), brush, 1.2f);
+        dc->DrawLine(D2D1::Point2F(center.x - 4.5f, center.y + 1.4f), D2D1::Point2F(center.x + 4.5f, center.y + 1.4f), brush, 1.2f);
+        dc->FillRectangle(D2D1::RectF(center.x - 2.6f, center.y + 2.2f, center.x - 1.2f, center.y + 3.4f), brush);
+        dc->FillRectangle(D2D1::RectF(center.x - 0.5f, center.y + 2.2f, center.x + 0.9f, center.y + 3.4f), brush);
+        dc->FillRectangle(D2D1::RectF(center.x + 1.6f, center.y + 2.2f, center.x + 3.0f, center.y + 3.4f), brush);
         break;
 
     case ContextAction::CloseMenu:
@@ -3327,7 +3507,6 @@ void MenuWindow::ShowContextMenuForEntry(const SearchHit& hit, POINT screenPt) {
         contextItems_.push_back({ContextAction::CopyName, L"Copy name"});
     }
     contextItems_.push_back({ContextAction::OpenProperties, L"Properties..."});
-    contextItems_.push_back({ContextAction::OpenTaskbarEditor, L"Taskbar editor..."});
     OpenContextPopupAt(screenPt);
 }
 
@@ -3390,8 +3569,7 @@ void MenuWindow::ShowTaskbarContextMenu(POINT screenPt) {
 
     contextTargetEntryId_ = 0;
     contextItems_.clear();
-    contextItems_.push_back({ContextAction::OpenTaskbarEditor, L"Edit taskbar..."});
-    contextItems_.push_back({ContextAction::OpenProperties, L"Start menu settings..."});
+    contextItems_.push_back({ContextAction::OpenTaskbarEditor, L"Properties"});
     contextItems_.push_back({ContextAction::OpenTaskManager, L"Task Manager"});
     contextItems_.push_back({ContextAction::OpenWindowsTaskbarSettings, L"Taskbar settings"});
 
@@ -3404,9 +3582,7 @@ void MenuWindow::ShowPillContextMenu(POINT screenPt) {
     HidePowerPopup();
     contextTargetEntryId_ = 0;
     contextItems_.clear();
-    contextItems_.push_back({ContextAction::OpenProperties, L"Properties..."});
-    contextItems_.push_back({ContextAction::OpenTaskbarEditor, L"Taskbar editor..."});
-    contextItems_.push_back({ContextAction::CloseMenu, L"Close menu"});
+    contextItems_.push_back({ContextAction::OpenProperties, L"Properties"});
 
     OpenContextPopupAt(screenPt);
 }
@@ -3665,16 +3841,7 @@ LRESULT MenuWindow::HandleMainMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 
     case WM_APP_VOLUME_STEP: {
-        const WORD vk = (static_cast<intptr_t>(wParam) > 0) ? VK_VOLUME_UP : VK_VOLUME_DOWN;
-        INPUT inputs[2]{};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = vk;
-        inputs[0].ki.dwExtraInfo = kInjectedInputTag;
-        inputs[1].type = INPUT_KEYBOARD;
-        inputs[1].ki.wVk = vk;
-        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        inputs[1].ki.dwExtraInfo = kInjectedInputTag;
-        SendInput(2, inputs, sizeof(INPUT));
+        ShowVolumeOsd(static_cast<intptr_t>(wParam) > 0 ? 1 : -1, false);
         return 0;
     }
 
@@ -3709,6 +3876,9 @@ LRESULT MenuWindow::HandleMainMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_APP_ICON_READY:
     case WM_APP_INDEX_READY:
+        if (widgetNotifyCb_) {
+            widgetNotifyCb_(msg, wParam, lParam);
+        }
         if (msg == WM_APP_ICON_READY) {
             iconBitmapCache_.erase(static_cast<uint32_t>(wParam));
         } else {
@@ -4418,6 +4588,602 @@ LRESULT MenuWindow::HandlePropertiesMessage(HWND hwnd, UINT msg, WPARAM wParam, 
         break;
     }
 
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void MenuWindow::RefreshVolumeAudioLists() {
+    volumeDevices_ = AudioController::EnumerateOutputDevices();
+    if (volumeDevices_.size() > 5) volumeDevices_.resize(5);
+
+    auto freshSessions = AudioController::EnumerateAppSessions();
+    if (freshSessions.size() > 6) freshSessions.resize(6);
+    // Preserve smooth displayVolume for existing sessions
+    for (auto& ns : freshSessions) {
+        for (const auto& old : volumeSessions_) {
+            if (old.isSystemSounds == ns.isSystemSounds && old.pid == ns.pid) {
+                ns.displayVolume = old.displayVolume;
+                break;
+            }
+        }
+    }
+    volumeSessions_ = std::move(freshSessions);
+}
+
+float MenuWindow::ComputeVolumeTargetHeightDip() const {
+    if (!volumeExpanded_) return kVolumeOsdCollapsedHeightDip;
+    float drawerH = 12.0f; // top padding
+    // Output devices section
+    drawerH += 22.0f; // "Output device" header
+    const size_t devCount = std::max<size_t>(1, volumeDevices_.size());
+    drawerH += static_cast<float>(devCount) * 30.0f + 8.0f;
+    // Sound mixer section
+    drawerH += 1.0f + 10.0f + 22.0f; // divider + gap + "Sound mixer" header
+    if (volumeSessions_.empty()) {
+        drawerH += 28.0f;
+    } else {
+        drawerH += static_cast<float>(volumeSessions_.size()) * 42.0f;
+    }
+    drawerH += 10.0f; // bottom gap above master divider
+    return std::min(kVolumeOsdMaxHeightDip, drawerH + kVolumeOsdCollapsedHeightDip);
+}
+
+void MenuWindow::PositionVolumeWindow() {
+    if (!volumeHwnd_) return;
+    const int wPx = ToPx(kVolumeOsdWidthDip, volumeDpi_);
+    const int hPx = ToPx(volumeCurHeightDip_, volumeDpi_);
+    const int slidePx = ToPx(volumeSlideYDip_, volumeDpi_);
+    const int x = volumeAnchorCenterXPx_ - wPx / 2;
+    const int y = volumeAnchorBottomPx_ - hPx + slidePx;
+    SetWindowPos(volumeHwnd_, HWND_TOPMOST, x, y, wPx, hPx, SWP_NOACTIVATE);
+}
+
+void MenuWindow::ToggleVolumeExpanded() {
+    volumeExpanded_ = !volumeExpanded_;
+    volumeLastActivitySec_ = NowSeconds();
+    if (volumeExpanded_) {
+        RefreshVolumeAudioLists();
+    }
+    volumeTargetHeightDip_ = ComputeVolumeTargetHeightDip();
+    RenderVolumeOsd();
+    StartAnimTimer();
+}
+
+void MenuWindow::ShowVolumeOsd(int stepDelta, bool toggleMute, float directScalar) {
+    if (!volumeHwnd_) return;
+
+    float level = volumeTargetLevel_;
+    bool muted = volumeMuted_;
+    if (!AudioController::AdjustMasterVolume(stepDelta, toggleMute, directScalar, level, muted)) {
+        return;
+    }
+
+    const double now = NowSeconds();
+    volumeTargetLevel_ = level;
+    volumeMuted_ = muted;
+    volumeLastActivitySec_ = now;
+
+    if (volumePhase_ == AnimPhase::Hidden) {
+        volumeDisplayLevel_ = level;
+        volumeExpanded_ = false;
+        volumeCurHeightDip_ = kVolumeOsdCollapsedHeightDip;
+        volumeTargetHeightDip_ = kVolumeOsdCollapsedHeightDip;
+        volumeExpandBlend_ = 0.0f;
+        config_.LoadFromRegistry();
+        ApplyWindowAttributes(volumeHwnd_);
+    }
+
+    // Anchor horizontally centered just above the taskbar on the cursor's monitor
+    if (volumePhase_ == AnimPhase::Hidden || volumePhase_ == AnimPhase::Closing) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            const UINT monDpi = GetDpiForWindow(hwnd_ ? hwnd_ : volumeHwnd_);
+            const int useDpi = (monDpi > 0) ? static_cast<int>(monDpi) : dpi_;
+            if (useDpi != volumeDpi_) {
+                volumeDpi_ = useDpi;
+                const float volRad = std::min(16.0f, std::max(10.0f, config_.windowRadiusDip));
+                InitSurface(volumeHwnd_, ToPx(kVolumeOsdWidthDip, volumeDpi_), ToPx(kVolumeOsdMaxHeightDip, volumeDpi_),
+                            volRad, volumeSwapChain_, volumeCompTarget_, volumeCompVisual_, volumeEffectGroup_,
+                            volumeSlot_, volumeTargetBitmap_);
+            }
+            const LONG workBottom = ComputeEffectiveWorkBottom(hMon, mi.rcWork);
+            volumeAnchorCenterXPx_ = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left) / 2;
+            volumeAnchorBottomPx_ = static_cast<int>(workBottom) - ToPx(14.0f, volumeDpi_);
+        }
+
+        volumePhase_ = AnimPhase::Opening;
+        volumePhaseStart_ = now;
+        volumeFade_ = 0.0f;
+        volumeSlideYDip_ = 10.0f;
+        const float volRad = std::min(16.0f, std::max(10.0f, config_.windowRadiusDip));
+        SyncSlotGeometry(volumeSlot_.get(), volumeEffectGroup_.Get(),
+                         kVolumeOsdWidthDip, volumeCurHeightDip_, volRad, 0.0f);
+        if (dcompDevice_) dcompDevice_->Commit();
+        PositionVolumeWindow();
+        ShowWindow(volumeHwnd_, SW_SHOWNOACTIVATE);
+    }
+
+    RenderVolumeOsd();
+    StartAnimTimer();
+}
+
+void MenuWindow::RenderVolumeOsd() {
+    if (!d2dCtx_ || !volumeTargetBitmap_ || !volumeSwapChain_) return;
+
+    const ThemePalette pal = GetPalette();
+    const float w = kVolumeOsdWidthDip;
+    const float h = volumeCurHeightDip_;
+    const float globalAlpha = std::clamp(volumeFade_, 0.0f, 1.0f);
+    const float effectiveWash = (config_.backdrop == BackdropStyle::Solid)
+                                    ? 0.96f
+                                    : std::max(pal.isLight ? 0.76f : 0.50f, config_.tintOpacity);
+    const float winR = std::min(16.0f, std::max(10.0f, config_.windowRadiusDip));
+
+    d2dCtx_->SetTarget(volumeTargetBitmap_.Get());
+    d2dCtx_->SetDpi(static_cast<float>(volumeDpi_), static_cast<float>(volumeDpi_));
+    d2dCtx_->BeginDraw();
+
+    d2dCtx_->Clear(D2D1::ColorF(0, 0, 0, 0));
+    d2dCtx_->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br;
+    d2dCtx_->CreateSolidColorBrush(Rgba(pal.bgR, pal.bgG, pal.bgB, effectiveWash * globalAlpha), &br);
+    d2dCtx_->FillRectangle(D2D1::RectF(0.0f, 0.0f, w, h), br.Get());
+
+    if (config_.border != BorderStyle::None) {
+        const float rimA = (config_.border == BorderStyle::Crisp) ? 0.22f : 0.11f;
+        br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, rimA * globalAlpha));
+        d2dCtx_->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(0.6f, 0.6f, w - 0.6f, h - 0.6f), winR - 0.5f, winR - 0.5f),
+            br.Get(), 1.0f);
+    }
+
+    auto drawSpeakerGlyph = [&](float cx, float cy, float level, bool muted, float scale, float alpha) {
+        br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, (muted ? 0.48f : 0.94f) * alpha));
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> spk;
+        if (d2dFactory_ && SUCCEEDED(d2dFactory_->CreatePathGeometry(&spk))) {
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(spk->Open(&sink))) {
+                sink->BeginFigure(D2D1::Point2F(cx - 6.0f * scale, cy - 2.3f * scale), D2D1_FIGURE_BEGIN_FILLED);
+                sink->AddLine(D2D1::Point2F(cx - 3.2f * scale, cy - 2.3f * scale));
+                sink->AddLine(D2D1::Point2F(cx + 0.5f * scale, cy - 5.5f * scale));
+                sink->AddLine(D2D1::Point2F(cx + 0.5f * scale, cy + 5.5f * scale));
+                sink->AddLine(D2D1::Point2F(cx - 3.2f * scale, cy + 2.3f * scale));
+                sink->AddLine(D2D1::Point2F(cx - 6.0f * scale, cy + 2.3f * scale));
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                d2dCtx_->FillGeometry(spk.Get(), br.Get());
+            }
+        }
+        if (muted || level <= 0.005f) {
+            d2dCtx_->DrawLine(D2D1::Point2F(cx + 2.8f * scale, cy - 2.3f * scale),
+                              D2D1::Point2F(cx + 7.0f * scale, cy + 2.3f * scale), br.Get(), 1.4f);
+            d2dCtx_->DrawLine(D2D1::Point2F(cx + 7.0f * scale, cy - 2.3f * scale),
+                              D2D1::Point2F(cx + 2.8f * scale, cy + 2.3f * scale), br.Get(), 1.4f);
+        } else {
+            d2dCtx_->DrawLine(D2D1::Point2F(cx + 3.0f * scale, cy - 2.5f * scale),
+                              D2D1::Point2F(cx + 3.6f * scale, cy), br.Get(), 1.35f);
+            d2dCtx_->DrawLine(D2D1::Point2F(cx + 3.6f * scale, cy),
+                              D2D1::Point2F(cx + 3.0f * scale, cy + 2.5f * scale), br.Get(), 1.35f);
+            if (level > 0.45f) {
+                d2dCtx_->DrawLine(D2D1::Point2F(cx + 5.4f * scale, cy - 4.4f * scale),
+                                  D2D1::Point2F(cx + 6.4f * scale, cy), br.Get(), 1.35f);
+                d2dCtx_->DrawLine(D2D1::Point2F(cx + 6.4f * scale, cy),
+                                  D2D1::Point2F(cx + 5.4f * scale, cy + 4.4f * scale), br.Get(), 1.35f);
+            }
+        }
+    };
+
+    const float masterTop = h - kVolumeOsdCollapsedHeightDip;
+
+    // 1. Expanded Output Devices & Per-App Sound Mixer Drawer (above the master row)
+    if (volumeExpandBlend_ > 0.02f && masterTop > 8.0f) {
+        const float drawerA = globalAlpha * std::clamp(volumeExpandBlend_, 0.0f, 1.0f);
+        d2dCtx_->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, w, masterTop), D2D1_ANTIALIAS_MODE_ALIASED);
+
+        float y = 12.0f;
+        // Output devices header
+        br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.90f * drawerA));
+        if (propSectionFont_) {
+            d2dCtx_->DrawTextW(L"OUTPUT DEVICE", 13, propSectionFont_.Get(),
+                               D2D1::RectF(14.0f, y, w - 14.0f, y + 18.0f), br.Get());
+        }
+        y += 22.0f;
+
+        if (volumeDevices_.empty()) {
+            br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.75f * drawerA));
+            if (rowTitleFont_) {
+                d2dCtx_->DrawTextW(L"No output devices", 17, rowTitleFont_.Get(),
+                                   D2D1::RectF(14.0f, y, w - 14.0f, y + 28.0f), br.Get());
+            }
+            y += 30.0f;
+        } else {
+            for (size_t i = 0; i < volumeDevices_.size(); ++i) {
+                const auto& dev = volumeDevices_[i];
+                const D2D1_RECT_F rowR = D2D1::RectF(8.0f, y, w - 8.0f, y + 28.0f);
+                const bool hov = (volumeHoverRow_ == static_cast<int>(i));
+                if (dev.isDefault || hov) {
+                    const float fillA = dev.isDefault ? (pal.isLight ? 0.65f : 0.10f) : (pal.isLight ? 0.40f : 0.06f);
+                    br->SetColor(pal.isLight ? Rgba(255, 255, 255, fillA * drawerA)
+                                             : Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, fillA * drawerA));
+                    d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(rowR, 8.0f, 8.0f), br.Get());
+                }
+                const float rCy = (rowR.top + rowR.bottom) * 0.5f;
+                if (dev.isDefault) {
+                    br->SetColor(Rgba(pal.accentR, pal.accentG, pal.accentB, 0.96f * drawerA));
+                    d2dCtx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0f, rCy), 3.5f, 3.5f), br.Get());
+                } else {
+                    br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.45f * drawerA));
+                    d2dCtx_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(20.0f, rCy), 3.5f, 3.5f), br.Get(), 1.1f);
+                }
+                br->SetColor(dev.isDefault ? Rgba(pal.brightR, pal.brightG, pal.brightB, drawerA)
+                                           : Rgba(pal.textR, pal.textG, pal.textB, 0.85f * drawerA));
+                if (powerFont_) {
+                    d2dCtx_->DrawTextW(dev.name.c_str(), static_cast<UINT32>(dev.name.size()), powerFont_.Get(),
+                                       D2D1::RectF(32.0f, rowR.top, rowR.right - 10.0f, rowR.bottom), br.Get());
+                }
+                y += 30.0f;
+            }
+        }
+
+        y += 8.0f;
+        br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.09f * drawerA));
+        d2dCtx_->DrawLine(D2D1::Point2F(14.0f, y), D2D1::Point2F(w - 14.0f, y), br.Get(), 1.0f);
+        y += 11.0f;
+
+        // Sound mixer header
+        br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.90f * drawerA));
+        if (propSectionFont_) {
+            d2dCtx_->DrawTextW(L"SOUND MIXER", 11, propSectionFont_.Get(),
+                               D2D1::RectF(14.0f, y, w - 14.0f, y + 18.0f), br.Get());
+        }
+        y += 22.0f;
+
+        if (volumeSessions_.empty()) {
+            br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.72f * drawerA));
+            if (powerFont_) {
+                d2dCtx_->DrawTextW(L"No active app audio", 19, powerFont_.Get(),
+                                   D2D1::RectF(14.0f, y, w - 14.0f, y + 26.0f), br.Get());
+            }
+        } else {
+            for (size_t i = 0; i < volumeSessions_.size(); ++i) {
+                const auto& s = volumeSessions_[i];
+                const float rowTop = y;
+                const bool hov = (volumeHoverRow_ == 100 + static_cast<int>(i));
+                if (hov) {
+                    br->SetColor(pal.isLight ? Rgba(255, 255, 255, 0.35f * drawerA)
+                                             : Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.05f * drawerA));
+                    d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(8.0f, rowTop, w - 8.0f, rowTop + 40.0f), 8.0f, 8.0f), br.Get());
+                }
+
+                // App speaker button
+                drawSpeakerGlyph(22.0f, rowTop + 21.0f, s.displayVolume, s.muted, 0.82f, drawerA);
+
+                // App name + pct
+                br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.92f * drawerA));
+                if (powerFont_) {
+                    d2dCtx_->DrawTextW(s.name.c_str(), static_cast<UINT32>(s.name.size()), powerFont_.Get(),
+                                       D2D1::RectF(kVolumeTrackLeftDip, rowTop + 2.0f, w - 48.0f, rowTop + 20.0f), br.Get());
+                }
+                wchar_t sPct[16]{};
+                const int sp = s.muted ? 0 : static_cast<int>(std::lround(std::clamp(s.volume, 0.0f, 1.0f) * 100.0f));
+                swprintf_s(sPct, L"%d", sp);
+                br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.90f * drawerA));
+                if (rowCatFont_) {
+                    d2dCtx_->DrawTextW(sPct, static_cast<UINT32>(wcslen(sPct)), rowCatFont_.Get(),
+                                       D2D1::RectF(w - 46.0f, rowTop + 2.0f, w - 14.0f, rowTop + 20.0f), br.Get());
+                }
+
+                // App slider track
+                const float sTrackR = w - 16.0f;
+                const float sTrackW = sTrackR - kVolumeTrackLeftDip;
+                const float sBarY = rowTop + 28.0f;
+                br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.14f * drawerA));
+                d2dCtx_->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(kVolumeTrackLeftDip, sBarY - 2.0f, sTrackR, sBarY + 2.0f), 2.0f, 2.0f), br.Get());
+
+                const float sFillW = s.muted ? 0.0f : (sTrackW * std::clamp(s.displayVolume, 0.0f, 1.0f));
+                if (sFillW > 1.0f) {
+                    br->SetColor(Rgba(pal.accentR, pal.accentG, pal.accentB, 0.92f * drawerA));
+                    d2dCtx_->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(kVolumeTrackLeftDip, sBarY - 2.0f, kVolumeTrackLeftDip + sFillW, sBarY + 2.0f), 2.0f, 2.0f),
+                        br.Get());
+                }
+                y += 42.0f;
+            }
+        }
+
+        d2dCtx_->PopAxisAlignedClip();
+
+        // Subtle divider above master row
+        br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.10f * drawerA));
+        d2dCtx_->DrawLine(D2D1::Point2F(14.0f, masterTop), D2D1::Point2F(w - 14.0f, masterTop), br.Get(), 1.0f);
+    }
+
+    // 2. Master Volume Row (always anchored at bottom)
+    const float cy = masterTop + kVolumeOsdCollapsedHeightDip * 0.5f;
+
+    if (volumeHoverRow_ == -3) {
+        br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.09f * globalAlpha));
+        d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(8.0f, masterTop + 7.0f, 36.0f, masterTop + 39.0f), 8.0f, 8.0f), br.Get());
+    }
+    drawSpeakerGlyph(22.0f, cy, volumeDisplayLevel_, volumeMuted_, 1.0f, globalAlpha);
+
+    // Master track & filled bar
+    const float trackW = kVolumeTrackRightDip - kVolumeTrackLeftDip;
+    const D2D1_ROUNDED_RECT trackRR = D2D1::RoundedRect(
+        D2D1::RectF(kVolumeTrackLeftDip, cy - 2.5f, kVolumeTrackRightDip, cy + 2.5f), 2.5f, 2.5f);
+    br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.16f * globalAlpha));
+    d2dCtx_->FillRoundedRectangle(trackRR, br.Get());
+
+    const float fillLvl = volumeMuted_ ? 0.0f : std::clamp(volumeDisplayLevel_, 0.0f, 1.0f);
+    const float fillW = trackW * fillLvl;
+    if (fillW > 1.0f) {
+        br->SetColor(Rgba(pal.accentR, pal.accentG, pal.accentB, 0.96f * globalAlpha));
+        d2dCtx_->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(kVolumeTrackLeftDip, cy - 2.5f, kVolumeTrackLeftDip + fillW, cy + 2.5f), 2.5f, 2.5f),
+            br.Get());
+        // Crisp circular thumb when hovered or dragging
+        if (volumeHovered_ || volumeDragTarget_ == 0) {
+            br->SetColor(Rgba(pal.brightR, pal.brightG, pal.brightB, 0.98f * globalAlpha));
+            d2dCtx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kVolumeTrackLeftDip + fillW, cy), 5.0f, 5.0f), br.Get());
+        }
+    }
+
+    // Percentage readout
+    wchar_t pctBuf[16]{};
+    const int pct = volumeMuted_ ? 0 : static_cast<int>(std::lround(std::clamp(volumeTargetLevel_, 0.0f, 1.0f) * 100.0f));
+    swprintf_s(pctBuf, L"%d", pct);
+    br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, (volumeMuted_ ? 0.55f : 0.96f) * globalAlpha));
+    if (rowCatFont_) {
+        d2dCtx_->DrawTextW(pctBuf, static_cast<UINT32>(wcslen(pctBuf)), rowCatFont_.Get(),
+                           D2D1::RectF(kVolumeTrackRightDip + 4.0f, masterTop, kVolumeExpandBtnLeftDip - 4.0f, h), br.Get());
+    }
+
+    // Expand / Mixer chevron button on the right
+    const D2D1_RECT_F expR = D2D1::RectF(kVolumeExpandBtnLeftDip, masterTop + 8.0f, w - 8.0f, h - 8.0f);
+    if (volumeHoverRow_ == -2 || volumeExpanded_) {
+        br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, (volumeExpanded_ ? 0.12f : 0.08f) * globalAlpha));
+        d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(expR, 8.0f, 8.0f), br.Get());
+    }
+    const float expCx = (expR.left + expR.right) * 0.5f;
+    const float expCy = (expR.top + expR.bottom) * 0.5f;
+    const float flip = 1.0f - 2.0f * volumeExpandBlend_; // +1 = up chevron (expand), -1 = down chevron (collapse)
+    br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.85f * globalAlpha));
+    d2dCtx_->DrawLine(D2D1::Point2F(expCx - 4.0f, expCy + 2.0f * flip), D2D1::Point2F(expCx, expCy - 2.0f * flip), br.Get(), 1.4f);
+    d2dCtx_->DrawLine(D2D1::Point2F(expCx, expCy - 2.0f * flip), D2D1::Point2F(expCx + 4.0f, expCy + 2.0f * flip), br.Get(), 1.4f);
+
+    d2dCtx_->PopAxisAlignedClip();
+    d2dCtx_->EndDraw();
+    volumeSwapChain_->Present(0, 0);
+}
+
+LRESULT CALLBACK MenuWindow::VolumeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MenuWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<MenuWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<MenuWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) return self->HandleVolumeMessage(hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT MenuWindow::HandleVolumeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto hitTestRow = [&](float x, float y) -> int {
+        const float masterTop = volumeCurHeightDip_ - kVolumeOsdCollapsedHeightDip;
+        if (y >= masterTop) {
+            if (x < 38.0f) return -3;
+            if (x >= kVolumeExpandBtnLeftDip) return -2;
+            return -1;
+        }
+        if (!volumeExpanded_) return -1;
+        float curY = 34.0f; // 12 + 22
+        if (volumeDevices_.empty()) {
+            curY += 30.0f;
+        } else {
+            for (size_t i = 0; i < volumeDevices_.size(); ++i) {
+                if (y >= curY && y < curY + 30.0f) return static_cast<int>(i);
+                curY += 30.0f;
+            }
+        }
+        curY += 8.0f + 11.0f + 22.0f;
+        for (size_t i = 0; i < volumeSessions_.size(); ++i) {
+            if (y >= curY && y < curY + 42.0f) return 100 + static_cast<int>(i);
+            curY += 42.0f;
+        }
+        return -1;
+    };
+
+    switch (msg) {
+    case WM_NCCALCSIZE:
+        if (wParam == TRUE) return 0;
+        break;
+    case WM_NCHITTEST:
+        return HTCLIENT;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEACTIVATE:
+        return volumeExpanded_ ? MA_ACTIVATE : MA_NOACTIVATE;
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) == WA_INACTIVE && volumeExpanded_ && volumePhase_ != AnimPhase::Hidden) {
+            volumeExpanded_ = false;
+            volumePhase_ = AnimPhase::Closing;
+            volumePhaseStart_ = NowSeconds();
+            StartAnimTimer();
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && volumePhase_ != AnimPhase::Hidden) {
+            volumeExpanded_ = false;
+            volumePhase_ = AnimPhase::Closing;
+            volumePhaseStart_ = NowSeconds();
+            StartAnimTimer();
+            return 0;
+        }
+        break;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        RenderVolumeOsd();
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (delta == 0) return 0;
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd, &pt);
+        const float x = ToDip(pt.x, volumeDpi_);
+        const float y = ToDip(pt.y, volumeDpi_);
+        const int row = hitTestRow(x, y);
+        if (row >= 100 && static_cast<size_t>(row - 100) < volumeSessions_.size()) {
+            auto& s = volumeSessions_[static_cast<size_t>(row - 100)];
+            float nv = s.volume;
+            bool nm = s.muted;
+            if (AudioController::SetAppSessionVolume(s.pid, s.isSystemSounds, -1.0f, delta > 0 ? 1 : -1, false, nv, nm)) {
+                s.volume = nv;
+                s.muted = nm;
+                volumeLastActivitySec_ = NowSeconds();
+                RenderVolumeOsd();
+                StartAnimTimer();
+            }
+        } else {
+            ShowVolumeOsd(delta > 0 ? 1 : -1, false);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        const float x = ToDip(GET_X_LPARAM(lParam), volumeDpi_);
+        const float y = ToDip(GET_Y_LPARAM(lParam), volumeDpi_);
+        volumeLastActivitySec_ = NowSeconds();
+        const int row = hitTestRow(x, y);
+        const float masterTop = volumeCurHeightDip_ - kVolumeOsdCollapsedHeightDip;
+
+        if (y >= masterTop) {
+            if (row == -3) {
+                ShowVolumeOsd(0, true);
+            } else if (row == -2) {
+                ToggleVolumeExpanded();
+                if (volumeExpanded_) {
+                    SetForegroundWindow(hwnd);
+                }
+            } else {
+                volumeDragTarget_ = 0;
+                SetCapture(hwnd);
+                const float norm = (x - kVolumeTrackLeftDip) / (kVolumeTrackRightDip - kVolumeTrackLeftDip);
+                ShowVolumeOsd(0, false, std::clamp(norm, 0.0f, 1.0f));
+            }
+            return 0;
+        }
+
+        if (row >= 0 && row < static_cast<int>(volumeDevices_.size())) {
+            const std::wstring targetId = volumeDevices_[static_cast<size_t>(row)].id;
+            if (AudioController::SetDefaultOutputDevice(targetId)) {
+                RefreshVolumeAudioLists();
+                float lv = volumeTargetLevel_;
+                bool mu = volumeMuted_;
+                if (AudioController::AdjustMasterVolume(0, false, -1.0f, lv, mu)) {
+                    volumeTargetLevel_ = lv;
+                    volumeMuted_ = mu;
+                }
+                volumeTargetHeightDip_ = ComputeVolumeTargetHeightDip();
+                RenderVolumeOsd();
+                StartAnimTimer();
+            }
+            return 0;
+        }
+
+        if (row >= 100 && static_cast<size_t>(row - 100) < volumeSessions_.size()) {
+            const size_t idx = static_cast<size_t>(row - 100);
+            auto& s = volumeSessions_[idx];
+            if (x < 38.0f) {
+                float nv = s.volume;
+                bool nm = s.muted;
+                if (AudioController::SetAppSessionVolume(s.pid, s.isSystemSounds, -1.0f, 0, true, nv, nm)) {
+                    s.volume = nv;
+                    s.muted = nm;
+                    RenderVolumeOsd();
+                }
+            } else {
+                volumeDragTarget_ = row;
+                SetCapture(hwnd);
+                const float sTrackR = kVolumeOsdWidthDip - 16.0f;
+                const float norm = std::clamp((x - kVolumeTrackLeftDip) / (sTrackR - kVolumeTrackLeftDip), 0.0f, 1.0f);
+                float nv = s.volume;
+                bool nm = s.muted;
+                if (AudioController::SetAppSessionVolume(s.pid, s.isSystemSounds, norm, 0, false, nv, nm)) {
+                    s.volume = nv;
+                    s.muted = nm;
+                    RenderVolumeOsd();
+                    StartAnimTimer();
+                }
+            }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!volumeHovered_) {
+            volumeHovered_ = true;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        const float x = ToDip(GET_X_LPARAM(lParam), volumeDpi_);
+        const float y = ToDip(GET_Y_LPARAM(lParam), volumeDpi_);
+        volumeLastActivitySec_ = NowSeconds();
+
+        if (volumeDragTarget_ == 0) {
+            const float norm = (x - kVolumeTrackLeftDip) / (kVolumeTrackRightDip - kVolumeTrackLeftDip);
+            ShowVolumeOsd(0, false, std::clamp(norm, 0.0f, 1.0f));
+            return 0;
+        }
+        if (volumeDragTarget_ >= 100 && static_cast<size_t>(volumeDragTarget_ - 100) < volumeSessions_.size()) {
+            auto& s = volumeSessions_[static_cast<size_t>(volumeDragTarget_ - 100)];
+            const float sTrackR = kVolumeOsdWidthDip - 16.0f;
+            const float norm = std::clamp((x - kVolumeTrackLeftDip) / (sTrackR - kVolumeTrackLeftDip), 0.0f, 1.0f);
+            float nv = s.volume;
+            bool nm = s.muted;
+            if (AudioController::SetAppSessionVolume(s.pid, s.isSystemSounds, norm, 0, false, nv, nm)) {
+                s.volume = nv;
+                s.muted = nm;
+                RenderVolumeOsd();
+                StartAnimTimer();
+            }
+            return 0;
+        }
+
+        const int newHover = hitTestRow(x, y);
+        if (newHover != volumeHoverRow_) {
+            volumeHoverRow_ = newHover;
+            RenderVolumeOsd();
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        volumeHovered_ = false;
+        volumeHoverRow_ = -1;
+        volumeLastActivitySec_ = NowSeconds();
+        RenderVolumeOsd();
+        return 0;
+    case WM_LBUTTONUP:
+        if (volumeDragTarget_ >= 0) {
+            volumeDragTarget_ = -1;
+            ReleaseCapture();
+            volumeLastActivitySec_ = NowSeconds();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        volumeDragTarget_ = -1;
+        return 0;
+    default:
+        break;
+    }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 

@@ -36,6 +36,17 @@ public:
     // Runs the prioritized automatic background service that keeps ModernStart
     // loaded in explorer.exe and automatically reopens it after Explorer restarts.
     static int RunServiceLoop();
+
+    struct UpdateCheckResult {
+        bool success = false;
+        bool updateAvailable = false;
+        std::wstring latestVersion;
+        std::wstring downloadUrl;
+        std::wstring errorMessage;
+    };
+
+    static UpdateCheckResult CheckForGitHubUpdate();
+    static bool DownloadAndLaunchUpdate(const std::wstring& downloadUrl, std::wstring* outError = nullptr);
 };
 
 } // namespace nsm

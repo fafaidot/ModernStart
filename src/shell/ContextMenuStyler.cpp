@@ -64,7 +64,7 @@ MenuPalette GetMenuPalette(ThemePreset theme) {
     case ThemePreset::Midnight:
         return {false, 18, 22, 40, 242, 244, 255, 148, 154, 184, 99, 102, 241, 255};
     case ThemePreset::Light:
-        return {true, 244, 245, 250, 22, 24, 28, 112, 118, 130, 0, 103, 192, 0};
+        return {true, 250, 250, 252, 18, 20, 24, 92, 96, 106, 0, 103, 192, 0};
     }
     return {false, 26, 26, 29, 244, 244, 248, 148, 152, 162, 0, 120, 212, 255};
 }
@@ -236,6 +236,7 @@ ContextMenuConfig ContextMenuStyler::EffectiveConfig() const {
         eff.tintOpacity = menuConfig_.tintOpacity;
         eff.cornerRadiusDip = menuConfig_.windowRadiusDip;
     }
+    eff.theme = MenuConfig::ResolveAutoTheme(eff.theme, menuConfig_.autoTheme);
     eff.Clamp();
     return eff;
 }
@@ -365,6 +366,9 @@ void ContextMenuStyler::ApplyBackdropToMenu(HWND hwnd) const {
                 effAlpha = std::clamp(cfg.tintOpacity * 0.40f, 0.12f, 0.34f);
             } else if (cfg.backdrop == BackdropStyle::Mica || cfg.backdrop == BackdropStyle::Tabbed) {
                 effAlpha = std::clamp(cfg.tintOpacity * 0.78f + 0.14f, 0.34f, 0.78f);
+            }
+            if (pal.isLight && cfg.backdrop != BackdropStyle::Clear) {
+                effAlpha = std::max(0.76f, effAlpha);
             }
             const DWORD a = static_cast<DWORD>(std::lround(effAlpha * 255.0f));
             const DWORD col = (a << 24) | (static_cast<DWORD>(pal.bgB) << 16) |

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ModernStart VERSION 1.0.1 LANGUAGES CXX)
+project(ModernStart VERSION 1.0.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,16 +33,40 @@ target_link_libraries(ModernStartTap PRIVATE
     oleaut32
 )
 
+add_library(ModernStartDwm SHARED
+    src/dwm/ModernStartDwm.cpp
+    src/dwm/ModernStartDwm.def
+    src/common/Version.rc
+)
+
+target_include_directories(ModernStartDwm PRIVATE src)
+target_compile_definitions(ModernStartDwm PRIVATE
+    NSM_FILE_DESCRIPTION="ModernStart DWM Window Corner Hook"
+    NSM_INTERNAL_NAME="ModernStartDwm"
+    NSM_ORIGINAL_FILENAME="ModernStartDwm.dll"
+    NSM_FILE_TYPE=VFT_DLL
+)
+
+target_link_libraries(ModernStartDwm PRIVATE
+    user32
+    advapi32
+    dwmapi
+    shell32
+)
+
 add_library(ModernStartShell SHARED
     src/common/Config.cpp
     src/shell/CompositionHost.cpp
     src/shell/ContextMenuStyler.cpp
+    src/shell/DesktopWidgets.cpp
     src/shell/DllMain.cpp
     src/shell/ExplorerHook.cpp
     src/shell/AppIndexer.cpp
+    src/shell/AudioController.cpp
     src/shell/MenuWindow.cpp
     src/shell/PowerActions.cpp
     src/shell/TaskbarManager.cpp
+    src/shell/WidgetWindow.cpp
     src/shell/ModernStartShell.def
     src/common/Version.rc
 )
@@ -102,6 +126,7 @@ set_target_properties(ModernStartLoader PROPERTIES WIN32_EXECUTABLE TRUE)
 add_executable(ModernStart
     src/app/ModernStartMain.cpp
     src/app/AppWindow.cpp
+    src/app/DwmCornerManager.cpp
     src/app/ServiceManager.cpp
     src/common/Config.cpp
     src/shell/CompositionHost.cpp
@@ -128,6 +153,7 @@ target_link_libraries(ModernStart PRIVATE
     user32
     gdi32
     winmm
+    winhttp
     uuid
 )
 
@@ -150,13 +176,14 @@ add_executable(ModernStartSetup
 
 set_source_files_properties("${CMAKE_BINARY_DIR}/Payload.rc" PROPERTIES
     OBJECT_DEPENDS
-    "$<TARGET_FILE:ModernStart>;$<TARGET_FILE:ModernStartShell>;$<TARGET_FILE:ModernStartTap>;$<TARGET_FILE:ModernStartLoader>;${CMAKE_SOURCE_DIR}/assets/modernstart.ico;${CMAKE_SOURCE_DIR}/assets/logo.png"
+    "$<TARGET_FILE:ModernStart>;$<TARGET_FILE:ModernStartShell>;$<TARGET_FILE:ModernStartTap>;$<TARGET_FILE:ModernStartDwm>;$<TARGET_FILE:ModernStartLoader>;${CMAKE_SOURCE_DIR}/assets/modernstart.ico;${CMAKE_SOURCE_DIR}/assets/logo.png"
 )
 
 add_dependencies(ModernStartSetup
     ModernStart
     ModernStartShell
     ModernStartTap
+    ModernStartDwm
     ModernStartLoader
 )
 
@@ -183,6 +210,7 @@ target_link_libraries(ModernStartSetup PRIVATE
     user32
     gdi32
     winmm
+    winhttp
     uuid
 )
 
@@ -193,6 +221,7 @@ add_executable(ModernStartTests
     src/common/Config.cpp
     src/shell/CompositionHost.cpp
     src/shell/AppIndexer.cpp
+    src/shell/AudioController.cpp
     src/shell/MenuWindow.cpp
     src/shell/PowerActions.cpp
     src/shell/TaskbarManager.cpp

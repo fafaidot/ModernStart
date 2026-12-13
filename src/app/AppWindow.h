@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/ServiceManager.h"
 #include "common/Config.h"
 #include "common/Protocol.h"
 #include "shell/CompositionHost.h"
@@ -13,6 +14,7 @@
 #include <wrl/client.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -52,7 +54,9 @@ private:
         NavWelcome,
         NavStartMenu,
         NavTaskbar,
+        NavWidgets,
         NavContextMenu,
+        NavCorners,
         NavAdvanced,
         SidebarReload,
         TitleMin,
@@ -70,6 +74,7 @@ private:
         SmEnabled,
         SmBackdrop,
         SmTheme,
+        SmAutoTheme,
         SmBorder,
         SmPosition,
         SmOpacity,
@@ -136,7 +141,73 @@ private:
         CtxHoverRadius,
         CtxReset,
 
+        // Desktop Widgets controls
+        WdgEnabled,
+        WdgSnapGrid,
+        WdgGridSize,
+        WdgBarSelect,
+        WdgBarAdd,
+        WdgBarRemove,
+        WdgAppsEnabled,
+        WdgLayout,
+        WdgGridCols,
+        WdgSeparate,
+        WdgIconSize,
+        WdgIconSpacing,
+        WdgIconOpacity,
+        WdgHoverScale,
+        WdgBackdropStyle,
+        WdgBackdropOpacity,
+        WdgCornerRadius,
+        WdgShowDividers,
+        WdgShadowStyle,
+        WdgShadowOpacity,
+        WdgShadowSoftness,
+        WdgShadowOffsetY,
+        WdgShadowWidth,
+        WdgShowLabels,
+        WdgLabelSize,
+        WdgLockPos,
+        WdgCenterPos,
+        WdgAppFilter,
+        WdgAppFilterClear,
+        WdgAppToggle,
+        WdgAppMoveUp,
+        WdgAppMoveDown,
+        WdgAppShowAll,
+        WdgAppClear,
+        WdgClockEnabled,
+        WdgClockFont,
+        WdgClockScale,
+        WdgClock24Hour,
+        WdgClockSeconds,
+        WdgClockGreeting,
+        WdgClockDate,
+        WdgClockShowBg,
+        WdgClockCenter,
+        WdgSysMonEnabled,
+        WdgSysMonScale,
+        WdgSysMonCpu,
+        WdgSysMonRam,
+        WdgSysMonBattery,
+        WdgSysMonShowBg,
+        WdgSysMonResetPos,
+        WdgReset,
+
+        // Window Corners (dwm.exe) controls
+        CorEnabled,
+        CorPreset,
+        CorRadius,
+        CorSmallRadius,
+        CorTooltipRadius,
+        CorMaxMode,
+        CorAttach,
+        CorUnload,
+        CorReset,
+
         // Advanced / Service / Backup controls
+        SvcAppAcrylicBg,
+        SvcCheckUpdate,
         SvcExport,
         SvcImport,
         SvcInstall,
@@ -176,6 +247,8 @@ private:
         std::wstring regKey;
         bool pinned = false;
         uint32_t pinOrder = 0;
+        bool widgetPinned = false;
+        uint32_t widgetOrder = 0;
         bool hasCustomIcon = false;
     };
 
@@ -186,19 +259,31 @@ private:
     bool InitSurface();
     bool ResizeSurface(int wPx, int hPx);
     void ApplyWindowAttributes();
+    void LoadAppPrefs();
+    void SaveAppPrefs() const;
+    void StartUpdateCheck(bool userInitiated);
+    void StartUpdateDownload();
     void RefreshLiveStatus(bool checkScheduledTask = false);
-    void CommitChanges(bool saveMenu, bool saveTaskbar, bool saveCtx, bool applyOsSettings, bool immediateSignal);
+    void CommitChanges(bool saveMenu, bool saveTaskbar, bool saveCtx, bool applyOsSettings, bool immediateSignal,
+                       bool saveWidgets = false, bool saveBar = false, bool savePositions = false, bool saveCorners = false);
+    void StartDwmAction(bool inject);
     bool ExportSettingsToIni();
     bool ImportSettingsFromIni();
     void ShowToast(const std::wstring& message);
     void LoadInstalledApps(bool forceReload = false);
+    void ReloadWidgetAppsSelection();
+    void SelectWidgetBar(int barIdx);
     void SortInstalledApps();
     void SavePinnedOrderToRegistry();
+    void SaveWidgetAppsToRegistry();
     void ToggleInstalledAppPin(int appIndex);
     void MoveInstalledAppPin(int appIndex, int delta);
+    void ToggleWidgetApp(int appIndex);
+    void MoveWidgetApp(int appIndex, int delta);
     void PickCustomIconForApp(int appIndex);
     void ClearCustomIconForApp(int appIndex);
     void ClearAllPinnedApps();
+    void ClearAllWidgetApps();
 
     static Palette PaletteForTheme(ThemePreset theme);
     Palette ActivePalette() const;
@@ -221,7 +306,7 @@ private:
     float winHeightDip_ = 680.0f;
     int surfaceWidthPx_ = 0;
     int surfaceHeightPx_ = 0;
-    int activeTab_ = 0; // 0 = Overview, 1 = Start Menu, 2 = Taskbar, 3 = Context Menus, 4 = System
+    int activeTab_ = 0; // 0 = Overview, 1 = Start Menu, 2 = Taskbar, 3 = Widgets, 4 = Context Menus, 5 = Window Corners, 6 = System
     float scrollYDip_ = 0.0f;
     float maxScrollYDip_ = 0.0f;
 
@@ -234,23 +319,49 @@ private:
     float targetNavIndX_ = 0.0f;
     float targetNavIndW_ = 0.0f;
     bool navIndInitialized_ = false;
-    float tabActiveBlend_[5] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float tabActiveBlend_[7] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float contentSlideY_ = 0.0f;
     std::unordered_map<int, float> switchAnim_;
 
     MenuConfig menuCfg_{};
     TaskbarConfig tbCfg_{};
     ContextMenuConfig ctxCfg_{};
+    WidgetConfig widgetCfg_{};
+    AppBarConfig barCfg_{};
+    WindowCornersConfig cornersCfg_{};
+    int selectedBarIdx_ = 0;
+    bool appAcrylicBg_ = true;
 
     // Cached live service/shell status
     bool svcRunning_ = false;
     bool svcTaskInstalled_ = false;
     bool appInstalled_ = false;
     bool shellActive_ = false;
+    bool dwmActive_ = false;
+    bool dwmSymbolsCached_ = false;
+    bool dwmBusy_ = false;
+    std::wstring dwmStatusMsg_;
+    std::mutex dwmMutex_;
+    bool pendingDwmOk_ = false;
+    bool pendingDwmInject_ = false;
+    std::wstring pendingDwmMsg_;
     bool hasDiag_ = false;
     TaskbarDiagSnapshot diag_{};
     std::wstring statusBanner_;
     ULONGLONG toastExpireTick_ = 0;
+
+    // GitHub auto-updater state
+    bool updateChecking_ = false;
+    bool updateDownloading_ = false;
+    bool updateAvailable_ = false;
+    bool updateUserInitiated_ = false;
+    std::wstring updateLatestVer_;
+    std::wstring updateDownloadUrl_;
+    std::wstring updateStatusText_;
+    std::mutex updateMutex_;
+    ServiceManager::UpdateCheckResult pendingUpdateResult_{};
+    bool pendingDownloadOk_ = false;
+    std::wstring pendingDownloadErr_;
 
     // App picker state
     std::vector<InstalledAppItem> installedApps_;

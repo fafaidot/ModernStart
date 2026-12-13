@@ -77,7 +77,7 @@ ThemeColors GetThemeColors(ThemePreset theme) {
     case ThemePreset::Midnight:
         return {false, 18, 22, 38, 99, 102, 241, 255};
     case ThemePreset::Light:
-        return {true, 244, 244, 248, 0, 103, 192, 0};
+        return {true, 250, 250, 252, 0, 103, 192, 0};
     }
     return {false, 26, 26, 28, 0, 103, 192, 255};
 }
@@ -562,6 +562,7 @@ TaskbarManager::EffectiveVisualConfig TaskbarManager::ResolveEffectiveConfig() c
         eff.tintOpacity = config_.tintOpacity;
         eff.cornerRadiusDip = config_.cornerRadiusDip;
     }
+    eff.theme = MenuConfig::ResolveAutoTheme(eff.theme, menuConfig_.autoTheme);
     eff.widthPct = config_.widthPct;
     eff.heightDip = config_.heightDip;
     eff.iconScale = config_.iconScale;
@@ -1915,7 +1916,9 @@ void TaskbarManager::RenderBackdrop(TraySlot& slot, bool forceRender) {
     const ThemeColors pal = GetThemeColors(eff.theme);
     const float effectiveWash = (activeBd == BackdropStyle::Solid)
                                     ? std::max(0.94f, curOpacity)
-                                    : curOpacity;
+                                    : (pal.isLight && activeBd != BackdropStyle::Clear
+                                           ? std::max(0.76f, curOpacity)
+                                           : curOpacity);
 
     d2dCtx_->SetTarget(slot.targetBitmap.Get());
     d2dCtx_->SetDpi(static_cast<float>(slot.dpi), static_cast<float>(slot.dpi));

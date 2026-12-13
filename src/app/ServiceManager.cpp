@@ -3,12 +3,15 @@
 
 #include <objbase.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
+#include <winhttp.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <deque>
 #include <vector>
 
@@ -567,6 +570,7 @@ bool ServiceManager::InstallApp(std::wstring* outStatus) {
         kModernStartExeName,
         kDllName,
         kTapDllName,
+        kDwmDllName,
         kLoaderExeName,
     };
 
@@ -710,8 +714,8 @@ bool ServiceManager::UninstallApp(std::wstring* outStatus) {
             }
         } else {
             const wchar_t* files[] = {
-                kModernStartExeName, kDllName, kTapDllName, kLoaderExeName, L"Uninstall.exe",
-                L"ModernStart.exe.old", L"ModernStartShell.dll.old", L"ModernStartTap.dll.old", L"ModernStartLoader.exe.old"
+                kModernStartExeName, kDllName, kTapDllName, kDwmDllName, kLoaderExeName, L"Uninstall.exe",
+                L"ModernStart.exe.old", L"ModernStartShell.dll.old", L"ModernStartTap.dll.old", L"ModernStartDwm.dll.old", L"ModernStartLoader.exe.old"
             };
             for (const wchar_t* f : files) {
                 DeleteFileW((installDir + L"\\" + f).c_str());
@@ -877,6 +881,281 @@ int ServiceManager::RunServiceLoop() {
     ReleaseMutex(hMutex);
     CloseHandle(hMutex);
     return 0;
+}
+
+namespace {
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string ExtractJsonStringField(const std::string& json, size_t startPos, const char* key) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = json.find(pat, startPos);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return {};
+    pos = json.find('"', pos + 1);
+    if (pos == std::string::npos) return {};
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '\\' && pos < json.size()) {
+            char esc = json[pos++];
+            if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
+            else out.push_back(esc);
+        } else if (c == '"') {
+            break;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool ParseSemVer(const std::string& tag, int& outMaj, int& outMin, int& outPatch) {
+    size_t i = 0;
+    if (i < tag.size() && (tag[i] == 'v' || tag[i] == 'V')) ++i;
+    if (i >= tag.size() || tag[i] < '0' || tag[i] > '9') return false;
+    char* end1 = nullptr;
+    long maj = std::strtol(tag.c_str() + i, &end1, 10);
+    if (!end1 || *end1 != '.') return false;
+    char* end2 = nullptr;
+    long min = std::strtol(end1 + 1, &end2, 10);
+    if (!end2) return false;
+    long pat = 0;
+    if (*end2 == '.') {
+        pat = std::strtol(end2 + 1, nullptr, 10);
+    }
+    outMaj = static_cast<int>(maj);
+    outMin = static_cast<int>(min);
+    outPatch = static_cast<int>(pat);
+    return true;
+}
+
+bool IsNewerVersion(int maj, int min, int pat) {
+    if (maj != NSM_VERSION_MAJOR) return maj > NSM_VERSION_MAJOR;
+    if (min != NSM_VERSION_MINOR) return min > NSM_VERSION_MINOR;
+    return pat > NSM_VERSION_PATCH;
+}
+
+} // namespace
+
+ServiceManager::UpdateCheckResult ServiceManager::CheckForGitHubUpdate() {
+    UpdateCheckResult res;
+    HINTERNET hSession = WinHttpOpen(
+        L"ModernStart-Updater/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        res.errorMessage = L"Unable to initialize WinHTTP.";
+        return res;
+    }
+
+    WinHttpSetTimeouts(hSession, 5000, 8000, 8000, 10000);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        res.errorMessage = L"Unable to connect to GitHub.";
+        return res;
+    }
+
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect, L"GET", L"/repos/fafaidot/ModernStart/releases/latest",
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        res.errorMessage = L"Failed to create update request.";
+        return res;
+    }
+
+    const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
+    BOOL sent = WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (!sent || !WinHttpReceiveResponse(hRequest, nullptr)) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        res.errorMessage = L"Could not reach GitHub releases.";
+        return res;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    if (statusCode != 200) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        res.errorMessage = L"No published release found (HTTP " + std::to_wstring(statusCode) + L").";
+        return res;
+    }
+
+    std::string body;
+    DWORD avail = 0;
+    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+        std::string chunk(avail, '\0');
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(hRequest, chunk.data(), avail, &readBytes) || readBytes == 0) break;
+        chunk.resize(readBytes);
+        body += chunk;
+        if (body.size() > 512 * 1024) break;
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    const std::string tag = ExtractJsonStringField(body, 0, "tag_name");
+    int maj = 0, min = 0, pat = 0;
+    if (tag.empty() || !ParseSemVer(tag, maj, min, pat)) {
+        res.errorMessage = L"Invalid release version metadata.";
+        return res;
+    }
+
+    res.success = true;
+    res.latestVersion = (tag[0] == 'v' || tag[0] == 'V') ? Utf8ToWide(tag) : (L"v" + Utf8ToWide(tag));
+    res.updateAvailable = IsNewerVersion(maj, min, pat);
+
+    size_t searchPos = 0;
+    while (true) {
+        const size_t namePos = body.find("\"ModernStartSetup.exe\"", searchPos);
+        if (namePos == std::string::npos) break;
+        const std::string url = ExtractJsonStringField(body, namePos, "browser_download_url");
+        if (!url.empty()) {
+            res.downloadUrl = Utf8ToWide(url);
+            break;
+        }
+        searchPos = namePos + 22;
+    }
+
+    if (res.updateAvailable && res.downloadUrl.empty()) {
+        res.downloadUrl = L"https://github.com/fafaidot/ModernStart/releases/latest/download/ModernStartSetup.exe";
+    }
+    return res;
+}
+
+bool ServiceManager::DownloadAndLaunchUpdate(const std::wstring& downloadUrl, std::wstring* outError) {
+    if (downloadUrl.empty()) {
+        if (outError) *outError = L"Missing download URL.";
+        return false;
+    }
+
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    wchar_t path[2048]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = ARRAYSIZE(host);
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = ARRAYSIZE(path);
+    if (!WinHttpCrackUrl(downloadUrl.c_str(), 0, 0, &uc)) {
+        if (outError) *outError = L"Invalid download URL.";
+        return false;
+    }
+
+    HINTERNET hSession = WinHttpOpen(
+        L"ModernStart-Updater/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) {
+        if (outError) *outError = L"Unable to initialize WinHTTP.";
+        return false;
+    }
+
+    DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+    WinHttpSetTimeouts(hSession, 5000, 10000, 15000, 30000);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        if (outError) *outError = L"Unable to connect to download host.";
+        return false;
+    }
+
+    const DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest || !WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(hRequest, nullptr)) {
+        if (hRequest) WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        if (outError) *outError = L"Failed to download installer.";
+        return false;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    if (statusCode != 200) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        if (outError) *outError = L"Download failed (HTTP " + std::to_wstring(statusCode) + L").";
+        return false;
+    }
+
+    wchar_t tempDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempDir);
+    const std::wstring setupPath = std::wstring(tempDir) + L"ModernStartSetup.exe";
+
+    HANDLE hFile = CreateFileW(setupPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        if (outError) *outError = L"Could not write installer to Temp folder.";
+        return false;
+    }
+
+    DWORD totalWritten = 0;
+    DWORD avail = 0;
+    std::vector<char> buf;
+    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+        buf.resize(avail);
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(hRequest, buf.data(), avail, &readBytes) || readBytes == 0) break;
+        DWORD written = 0;
+        if (!WriteFile(hFile, buf.data(), readBytes, &written, nullptr) || written != readBytes) {
+            CloseHandle(hFile);
+            DeleteFileW(setupPath.c_str());
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            if (outError) *outError = L"Disk write error while saving installer.";
+            return false;
+        }
+        totalWritten += written;
+    }
+
+    CloseHandle(hFile);
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    if (totalWritten < 65536) {
+        DeleteFileW(setupPath.c_str());
+        if (outError) *outError = L"Downloaded installer was incomplete.";
+        return false;
+    }
+
+    const HINSTANCE launched = ShellExecuteW(nullptr, L"open", setupPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(launched) <= 32) {
+        if (outError) *outError = L"Failed to launch ModernStartSetup.exe.";
+        return false;
+    }
+    return true;
 }
 
 } // namespace nsm

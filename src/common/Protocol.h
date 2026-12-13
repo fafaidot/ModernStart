@@ -6,12 +6,14 @@ namespace nsm {
 
 inline constexpr wchar_t kDllName[] = L"ModernStartShell.dll";
 inline constexpr wchar_t kTapDllName[] = L"ModernStartTap.dll";
+inline constexpr wchar_t kDwmDllName[] = L"ModernStartDwm.dll";
 inline constexpr wchar_t kLoaderExeName[] = L"ModernStartLoader.exe";
 
 inline constexpr wchar_t kMenuWindowClass[] = L"ModernStart_AcrylicHostWnd";
 inline constexpr wchar_t kPowerWindowClass[] = L"ModernStart_PowerPopupWnd";
 inline constexpr wchar_t kContextWindowClass[] = L"ModernStart_ContextPopupWnd";
 inline constexpr wchar_t kPropertiesWindowClass[] = L"ModernStart_PropertiesWnd";
+inline constexpr wchar_t kVolumeWindowClass[] = L"ModernStart_VolumeOsdWnd";
 inline constexpr wchar_t kTaskbarBackdropWindowClass[] = L"ModernStart_TaskbarBackdropWnd";
 
 inline constexpr wchar_t kUnloadEventName[] = L"Local\\ModernStart_UnloadEvent_v1";

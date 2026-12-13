@@ -78,6 +78,8 @@ struct SettingsDef {
     const wchar_t* title;
     const wchar_t* uri;
     const wchar_t* keywords;
+    const wchar_t* args = nullptr;
+    const wchar_t* category = L"Settings";
 };
 
 const SettingsDef kSettingsPages[] = {
@@ -159,6 +161,54 @@ const SettingsDef kSettingsPages[] = {
     {L"Camera", L"ms-settings:privacy-webcam", L"webcam permissions"},
     {L"Microphone", L"ms-settings:privacy-microphone", L"mic permissions voice"},
     {L"Find my device", L"ms-settings:findmydevice", L"track"},
+    {L"Graphics settings", L"ms-settings:display-advancedgraphics", L"gpu hardware acceleration performance preference"},
+    {L"App volume and device preferences", L"ms-settings:apps-volume", L"sound mixer audio output input per app"},
+    {L"Storage Sense", L"ms-settings:storagesense", L"cleanup temporary files disk space"},
+    {L"Apps & features", L"ms-settings:appsfeatures", L"installed apps programs uninstall"},
+
+    // Classic Windows System Properties, Control Panel & Admin Tools
+    {L"View advanced system settings", L"SystemPropertiesAdvanced.exe", L"advanced system settings environment variables performance virtual memory startup recovery", nullptr, L"System"},
+    {L"Edit the system environment variables", L"rundll32.exe", L"environment variables path system user", L"sysdm.cpl,EditEnvironmentVariables", L"System"},
+    {L"Edit environment variables for your account", L"rundll32.exe", L"environment variables user account path", L"sysdm.cpl,EditEnvironmentVariables", L"System"},
+    {L"Adjust the appearance and performance of Windows", L"SystemPropertiesPerformance.exe", L"visual effects performance processor scheduling virtual memory animations", nullptr, L"System"},
+    {L"Create a restore point", L"SystemPropertiesProtection.exe", L"system protection restore point backup", nullptr, L"System"},
+    {L"System Properties", L"sysdm.cpl", L"computer name domain workgroup hardware remote desktop", nullptr, L"System"},
+    {L"View network connections", L"ncpa.cpl", L"network connections adapters ethernet wifi adapter settings", nullptr, L"System"},
+    {L"View network status and tasks", L"control.exe", L"network sharing center ethernet wifi", L"/name Microsoft.NetworkAndSharingCenter", L"System"},
+    {L"Device Manager", L"devmgmt.msc", L"hardware drivers devices usb pci audio gpu", nullptr, L"System"},
+    {L"Disk Management", L"diskmgmt.msc", L"partitions volumes drives format disk", nullptr, L"System"},
+    {L"Create and format hard disk partitions", L"diskmgmt.msc", L"disk management partition format volume drive", nullptr, L"System"},
+    {L"Computer Management", L"compmgmt.msc", L"admin tools disk services event viewer local users", nullptr, L"System"},
+    {L"Services", L"services.msc", L"background services daemon start stop restart", nullptr, L"System"},
+    {L"Event Viewer", L"eventvwr.msc", L"logs errors crash system application security", nullptr, L"System"},
+    {L"Task Scheduler", L"taskschd.msc", L"scheduled tasks automation cron triggers", nullptr, L"System"},
+    {L"Edit group policy", L"gpedit.msc", L"group policy local policy admin", nullptr, L"System"},
+    {L"Local Security Policy", L"secpol.msc", L"security policy audit permissions", nullptr, L"System"},
+    {L"Windows Defender Firewall with Advanced Security", L"wf.msc", L"firewall inbound outbound rules ports", nullptr, L"System"},
+    {L"Resource Monitor", L"resmon.exe", L"cpu memory disk network monitor processes", nullptr, L"System"},
+    {L"Performance Monitor", L"perfmon.exe", L"perfmon counters graphs telemetry", nullptr, L"System"},
+    {L"System Information", L"msinfo32.exe", L"hardware bios motherboard specs os version", nullptr, L"System"},
+    {L"System Configuration", L"msconfig.exe", L"boot safe mode startup services", nullptr, L"System"},
+    {L"Registry Editor", L"regedit.exe", L"regedit registry keys hklm hkcu", nullptr, L"System"},
+    {L"DirectX Diagnostic Tool", L"dxdiag.exe", L"gpu graphics sound directx diagnostics", nullptr, L"System"},
+    {L"Turn Windows features on or off", L"OptionalFeatures.exe", L"windows features wsl hyper-v telnet .net sandbox", nullptr, L"System"},
+    {L"Programs and Features", L"appwiz.cpl", L"uninstall programs remove apps add remove", nullptr, L"System"},
+    {L"Power Options", L"powercfg.cpl", L"power plan sleep lid battery performance", nullptr, L"System"},
+    {L"Edit power plan", L"powercfg.cpl", L"power options sleep display timeout", nullptr, L"System"},
+    {L"Mouse Properties", L"main.cpl", L"cursor pointer speed double click", nullptr, L"System"},
+    {L"Sound (Classic)", L"mmsys.cpl", L"playback recording devices audio volume", nullptr, L"System"},
+    {L"Internet Options", L"inetcpl.cpl", L"proxy certificates security internet", nullptr, L"System"},
+    {L"Region", L"intl.cpl", L"date format currency locale", nullptr, L"System"},
+    {L"Date and Time (Classic)", L"timedate.cpl", L"clock timezone ntp", nullptr, L"System"},
+    {L"User Accounts", L"netplwiz.exe", L"users passwords auto login", nullptr, L"System"},
+    {L"Credential Manager", L"control.exe", L"passwords windows credentials vault", L"/name Microsoft.CredentialManager", L"System"},
+    {L"Indexing Options", L"control.exe", L"windows search index locations", L"srchadmin.dll", L"System"},
+    {L"Disk Cleanup", L"cleanmgr.exe", L"free space temp files cleanup", nullptr, L"System"},
+    {L"Windows Memory Diagnostic", L"mdsched.exe", L"ram memory test", nullptr, L"System"},
+    {L"ClearType Text Tuner", L"cttune.exe", L"adjust cleartype text fonts", nullptr, L"System"},
+    {L"Color Management", L"colorcpl.exe", L"icc color profile monitor", nullptr, L"System"},
+    {L"Defragment and Optimize Drives", L"dfrgui.exe", L"trim ssd defrag optimize", nullptr, L"System"},
+    {L"Control Panel", L"control.exe", L"classic settings system admin", nullptr, L"System"},
 };
 
 } // namespace
@@ -221,23 +271,39 @@ void AppIndexer::BuildIndexSync() {
     {
         std::lock_guard<std::mutex> lock(dataMutex_);
         if (!entries_.empty()) {
-            std::unordered_map<std::wstring, const IconBitmapData*> prevIcons;
+            struct PrevIcons {
+                const IconBitmapData* stdIcon = nullptr;
+                const IconBitmapData* hiResIcon = nullptr;
+            };
+            std::unordered_map<std::wstring, PrevIcons> prevIcons;
             prevIcons.reserve(entries_.size());
             for (const auto& oldE : entries_) {
-                if (oldE && oldE->icon.attempted && oldE->icon.valid && !oldE->parsingName.empty()) {
+                if (!oldE || oldE->parsingName.empty()) continue;
+                const bool hasStd = oldE->icon.attempted && oldE->icon.valid;
+                const bool hasHi = oldE->hiResIcon.attempted && oldE->hiResIcon.valid;
+                if (hasStd || hasHi) {
                     const std::wstring key = oldE->parsingName + L"|" + oldE->customIconPath;
-                    prevIcons[key] = &oldE->icon;
+                    prevIcons[key] = PrevIcons{
+                        hasStd ? &oldE->icon : nullptr,
+                        hasHi ? &oldE->hiResIcon : nullptr,
+                    };
                 }
             }
             for (auto& newE : fresh) {
                 if (newE && !newE->parsingName.empty()) {
                     const std::wstring key = newE->parsingName + L"|" + newE->customIconPath;
                     auto it = prevIcons.find(key);
-                    if (it != prevIcons.end() && it->second) {
-                        newE->icon = *it->second;
-                        // Re-extract quietly in background so if an app's icon changed on disk
-                        // it updates seamlessly without flashing blank during re-index.
-                        newE->iconRefreshPending = true;
+                    if (it != prevIcons.end()) {
+                        if (it->second.stdIcon) {
+                            newE->icon = *it->second.stdIcon;
+                            // Re-extract quietly in background so if an app's icon changed on disk
+                            // it updates seamlessly without flashing blank during re-index.
+                            newE->iconRefreshPending = true;
+                        }
+                        if (it->second.hiResIcon) {
+                            newE->hiResIcon = *it->second.hiResIcon;
+                            newE->hiResIconRefreshPending = true;
+                        }
                     }
                 }
             }
@@ -355,13 +421,19 @@ void AppIndexer::IconThreadProc() {
     while (!stopping_) {
         uint32_t targetId = 0;
         bool isPriority = false;
+        bool isHiRes = false;
 
         {
             std::unique_lock<std::mutex> lock(iconQueueMutex_);
             if (iconQueueDirty_.exchange(false)) {
                 warmupCursor = 0;
             }
-            if (!priorityIconQueue_.empty()) {
+            if (!priorityHiResIconQueue_.empty()) {
+                targetId = priorityHiResIconQueue_.front();
+                priorityHiResIconQueue_.pop_front();
+                isPriority = true;
+                isHiRes = true;
+            } else if (!priorityIconQueue_.empty()) {
                 targetId = priorityIconQueue_.front();
                 priorityIconQueue_.pop_front();
                 isPriority = true;
@@ -390,7 +462,10 @@ void AppIndexer::IconThreadProc() {
         if (!entry) {
             std::unique_lock<std::mutex> lock(iconQueueMutex_);
             iconQueueCv_.wait_for(lock, std::chrono::milliseconds(400), [this]() {
-                return stopping_.load() || !priorityIconQueue_.empty() || iconQueueDirty_.load();
+                return stopping_.load() ||
+                       !priorityHiResIconQueue_.empty() ||
+                       !priorityIconQueue_.empty() ||
+                       iconQueueDirty_.load();
             });
             continue;
         }
@@ -399,30 +474,41 @@ void AppIndexer::IconThreadProc() {
         bool wasRefresh = false;
         {
             std::lock_guard<std::mutex> lock(dataMutex_);
-            needsExtract = (entry->kind != EntryKind::Settings) &&
-                           (!entry->icon.attempted || entry->iconRefreshPending);
-            wasRefresh = entry->iconRefreshPending;
+            if (isHiRes) {
+                needsExtract = (entry->kind != EntryKind::Settings) &&
+                               (!entry->hiResIcon.attempted || entry->hiResIconRefreshPending);
+                wasRefresh = entry->hiResIconRefreshPending;
+            } else {
+                needsExtract = (entry->kind != EntryKind::Settings) &&
+                               (!entry->icon.attempted || entry->iconRefreshPending);
+                wasRefresh = entry->iconRefreshPending;
+            }
         }
 
         if (needsExtract) {
             IconBitmapData loaded;
             loaded.attempted = true;
-            loaded.valid = ExtractIconForEntry(*entry, loaded);
+            loaded.valid = ExtractIconForEntry(*entry, loaded, isHiRes ? 256 : 72);
 
             bool pixelsChanged = false;
             {
                 std::lock_guard<std::mutex> lock(dataMutex_);
-                if (!wasRefresh || !entry->icon.valid) {
-                    entry->icon = std::move(loaded);
-                    pixelsChanged = entry->icon.valid;
+                IconBitmapData& dst = isHiRes ? entry->hiResIcon : entry->icon;
+                if (!wasRefresh || !dst.valid) {
+                    dst = std::move(loaded);
+                    pixelsChanged = dst.valid;
                 } else if (loaded.valid &&
-                           (loaded.width != entry->icon.width ||
-                            loaded.height != entry->icon.height ||
-                            loaded.bgraPremul != entry->icon.bgraPremul)) {
-                    entry->icon = std::move(loaded);
+                           (loaded.width != dst.width ||
+                            loaded.height != dst.height ||
+                            loaded.bgraPremul != dst.bgraPremul)) {
+                    dst = std::move(loaded);
                     pixelsChanged = true;
                 }
-                entry->iconRefreshPending = false;
+                if (isHiRes) {
+                    entry->hiResIconRefreshPending = false;
+                } else {
+                    entry->iconRefreshPending = false;
+                }
             }
 
             if ((isPriority || pixelsChanged) && notifyHwnd_ && IsWindow(notifyHwnd_)) {
@@ -443,10 +529,13 @@ void AppIndexer::LoadSettingsCatalog(std::vector<std::shared_ptr<AppEntry>>& out
         e->kind = EntryKind::Settings;
         e->title = def.title;
         e->titleLower = ToLower(e->title);
-        e->categoryLabel = L"Settings";
+        e->categoryLabel = (def.category && def.category[0] != L'\0') ? def.category : L"Settings";
         e->keywordsLower = ToLower(def.keywords);
         e->targetUri = def.uri;
-        e->parsingName = def.uri;
+        if (def.args) {
+            e->targetArgs = def.args;
+        }
+        e->parsingName = def.args ? (std::wstring(def.uri) + L" " + def.args) : def.uri;
         out.push_back(std::move(e));
     }
 }
@@ -648,6 +737,55 @@ void AppIndexer::LoadCustomIcons(std::vector<std::shared_ptr<AppEntry>>& entries
     RegCloseKey(hKey);
 }
 
+std::vector<SearchHit> AppIndexer::GetAppsByRegistrySubkey(const wchar_t* subkeyName, size_t maxCount) const {
+    std::vector<SearchHit> result;
+    if (!subkeyName || subkeyName[0] == L'\0' || maxCount == 0) return result;
+
+    HKEY hKey = nullptr;
+    const std::wstring subkey = std::wstring(kRegistrySubkey) + L"\\" + subkeyName;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return result;
+    }
+
+    struct OrderedHit {
+        uint32_t order;
+        SearchHit hit;
+    };
+    std::vector<OrderedHit> matched;
+
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        for (const auto& e : entries_) {
+            if (e->kind != EntryKind::App) continue;
+            const std::wstring& keyName = !e->parsingName.empty() ? e->parsingName : e->titleLower;
+            DWORD val = 0;
+            DWORD size = sizeof(val);
+            if (RegQueryValueExW(hKey, keyName.c_str(), nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &size) == ERROR_SUCCESS &&
+                val != 0) {
+                SearchHit h{};
+                h.entryId = e->id;
+                h.kind = e->kind;
+                h.title = e->title;
+                h.categoryLabel = e->categoryLabel;
+                matched.push_back({val, std::move(h)});
+            }
+        }
+    }
+    RegCloseKey(hKey);
+
+    std::sort(matched.begin(), matched.end(), [](const OrderedHit& a, const OrderedHit& b) {
+        if (a.order != b.order) return a.order < b.order;
+        return a.hit.title < b.hit.title;
+    });
+
+    const size_t n = std::min(matched.size(), maxCount);
+    result.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        result.push_back(std::move(matched[i].hit));
+    }
+    return result;
+}
+
 bool AppIndexer::ReloadPinnedFromRegistry() {
     std::lock_guard<std::mutex> lock(dataMutex_);
     std::vector<std::wstring> prevIcons;
@@ -665,6 +803,9 @@ bool AppIndexer::ReloadPinnedFromRegistry() {
     for (size_t i = 0; i < entries_.size(); ++i) {
         if (entries_[i]->customIconPath != prevIcons[i]) {
             entries_[i]->icon = IconBitmapData{};
+            entries_[i]->iconRefreshPending = false;
+            entries_[i]->hiResIcon = IconBitmapData{};
+            entries_[i]->hiResIconRefreshPending = false;
             anyIconChanged = true;
         }
     }
@@ -781,7 +922,7 @@ void AppIndexer::IncrementUsageCount(const std::wstring& key) {
 
 namespace {
 
-bool TryDecodeCustomImageWic(const std::wstring& filePath, IconBitmapData& outIcon) {
+bool TryDecodeCustomImageWic(const std::wstring& filePath, UINT targetSize, IconBitmapData& outIcon) {
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) {
         return false;
@@ -793,24 +934,54 @@ bool TryDecodeCustomImageWic(const std::wstring& filePath, IconBitmapData& outIc
         return false;
     }
 
-    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return false;
+    // For multi-frame icon files (.ico), pick the highest-resolution frame.
+    UINT frameCount = 1;
+    decoder->GetFrameCount(&frameCount);
+    if (frameCount == 0) return false;
 
-    UINT srcW = 0, srcH = 0;
-    if (FAILED(frame->GetSize(&srcW, &srcH)) || srcW == 0 || srcH == 0) return false;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> bestFrame;
+    UINT bestW = 0;
+    UINT bestH = 0;
+    uint64_t bestArea = 0;
+    for (UINT i = 0; i < frameCount; ++i) {
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> cand;
+        if (FAILED(decoder->GetFrame(i, &cand)) || !cand) continue;
+        UINT w = 0;
+        UINT h = 0;
+        if (FAILED(cand->GetSize(&w, &h)) || w == 0 || h == 0) continue;
+        const uint64_t area = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        if (!bestFrame || area > bestArea) {
+            bestFrame = cand;
+            bestW = w;
+            bestH = h;
+            bestArea = area;
+        }
+    }
+    if (!bestFrame || bestW == 0 || bestH == 0) return false;
 
-    constexpr UINT kTarget = 72;
-    const double scale = std::min(static_cast<double>(kTarget) / srcW, static_cast<double>(kTarget) / srcH);
-    const UINT dstW = std::max(1U, static_cast<UINT>(std::lround(srcW * scale)));
-    const UINT dstH = std::max(1U, static_cast<UINT>(std::lround(srcH * scale)));
+    const UINT maxDim = std::max(bestW, bestH);
+    const bool needsScale = (maxDim > targetSize);
+    const UINT canvasSize = needsScale ? targetSize : maxDim;
+    UINT dstW = bestW;
+    UINT dstH = bestH;
+    Microsoft::WRL::ComPtr<IWICBitmapSource> source = bestFrame;
 
-    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
-    if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) return false;
-    if (FAILED(scaler->Initialize(frame.Get(), dstW, dstH, WICBitmapInterpolationModeHighQualityCubic))) return false;
+    if (needsScale) {
+        const double scale = std::min(static_cast<double>(targetSize) / bestW, static_cast<double>(targetSize) / bestH);
+        dstW = std::max(1U, static_cast<UINT>(std::lround(bestW * scale)));
+        dstH = std::max(1U, static_cast<UINT>(std::lround(bestH * scale)));
+
+        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler) return false;
+        if (FAILED(scaler->Initialize(bestFrame.Get(), dstW, dstH, WICBitmapInterpolationModeHighQualityCubic))) {
+            return false;
+        }
+        source = scaler;
+    }
 
     Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
     if (FAILED(wic->CreateFormatConverter(&converter)) || !converter) return false;
-    if (FAILED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPBGRA,
+    if (FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA,
                                      WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
         return false;
     }
@@ -820,28 +991,46 @@ bool TryDecodeCustomImageWic(const std::wstring& filePath, IconBitmapData& outIc
         return false;
     }
 
-    // Center inside a clean 72x72 premultiplied BGRA canvas
-    std::vector<uint8_t> canvas(static_cast<size_t>(kTarget) * static_cast<size_t>(kTarget) * 4, 0);
-    const UINT offX = (kTarget - dstW) / 2;
-    const UINT offY = (kTarget - dstH) / 2;
+    // Clamp premultiplied channels <= alpha to eliminate any bicubic ringing on transparent edges.
+    if (needsScale) {
+        for (size_t i = 0; i < scaled.size(); i += 4) {
+            const uint8_t a = scaled[i + 3];
+            if (scaled[i + 0] > a) scaled[i + 0] = a;
+            if (scaled[i + 1] > a) scaled[i + 1] = a;
+            if (scaled[i + 2] > a) scaled[i + 2] = a;
+        }
+    }
+
+    if (dstW == canvasSize && dstH == canvasSize) {
+        outIcon.width = static_cast<int>(canvasSize);
+        outIcon.height = static_cast<int>(canvasSize);
+        outIcon.bgraPremul = std::move(scaled);
+        return true;
+    }
+
+    // Center inside a clean square premultiplied BGRA canvas
+    std::vector<uint8_t> canvas(static_cast<size_t>(canvasSize) * static_cast<size_t>(canvasSize) * 4, 0);
+    const UINT offX = (canvasSize - dstW) / 2;
+    const UINT offY = (canvasSize - dstH) / 2;
     for (UINT row = 0; row < dstH; ++row) {
-        memcpy(&canvas[(static_cast<size_t>(offY + row) * kTarget + offX) * 4],
+        memcpy(&canvas[(static_cast<size_t>(offY + row) * canvasSize + offX) * 4],
                &scaled[static_cast<size_t>(row) * dstW * 4],
                static_cast<size_t>(dstW) * 4);
     }
 
-    outIcon.width = static_cast<int>(kTarget);
-    outIcon.height = static_cast<int>(kTarget);
+    outIcon.width = static_cast<int>(canvasSize);
+    outIcon.height = static_cast<int>(canvasSize);
     outIcon.bgraPremul = std::move(canvas);
     return true;
 }
 
 } // namespace
 
-bool AppIndexer::ExtractIconForEntry(const AppEntry& entry, IconBitmapData& outIcon) const {
+bool AppIndexer::ExtractIconForEntry(const AppEntry& entry, IconBitmapData& outIcon, int targetSizePx) const {
+    const int clampedSize = std::clamp(targetSizePx, 16, 512);
     IShellItem* item = nullptr;
     if (!entry.customIconPath.empty()) {
-        if (TryDecodeCustomImageWic(entry.customIconPath, outIcon)) {
+        if (TryDecodeCustomImageWic(entry.customIconPath, static_cast<UINT>(clampedSize), outIcon)) {
             return true;
         }
         // Fallback for .exe / .dll / .lnk custom icon sources
@@ -863,8 +1052,11 @@ bool AppIndexer::ExtractIconForEntry(const AppEntry& entry, IconBitmapData& outI
     }
 
     HBITMAP hBmp = nullptr;
-    const SIZE desiredSize{72, 72};
+    const SIZE desiredSize{clampedSize, clampedSize};
     hr = factory->GetImage(desiredSize, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp);
+    if (FAILED(hr) || !hBmp) {
+        hr = factory->GetImage(desiredSize, SIIGBF_BIGGERSIZEOK, &hBmp);
+    }
     if (FAILED(hr) || !hBmp) {
         hr = factory->GetImage(desiredSize, SIIGBF_RESIZETOFIT, &hBmp);
     }
@@ -960,6 +1152,34 @@ bool AppIndexer::GetOrRequestIcon(uint32_t entryId, IconBitmapData& outIcon) con
     return hasIcon;
 }
 
+bool AppIndexer::GetOrRequestHiResIcon(uint32_t entryId, IconBitmapData& outIcon) const {
+    bool needsQueue = false;
+    bool hasIcon = false;
+    {
+        std::lock_guard<std::mutex> lock(dataMutex_);
+        auto it = idToIndex_.find(entryId);
+        if (it == idToIndex_.end()) return false;
+        const AppEntry& e = *entries_[it->second];
+        if (e.kind == EntryKind::Settings) return false;
+        if (e.hiResIcon.valid) {
+            outIcon = e.hiResIcon;
+            hasIcon = true;
+            needsQueue = e.hiResIconRefreshPending;
+        } else {
+            needsQueue = !e.hiResIcon.attempted || e.hiResIconRefreshPending;
+        }
+    }
+
+    if (needsQueue) {
+        std::lock_guard<std::mutex> qlock(iconQueueMutex_);
+        if (std::find(priorityHiResIconQueue_.begin(), priorityHiResIconQueue_.end(), entryId) == priorityHiResIconQueue_.end()) {
+            priorityHiResIconQueue_.push_back(entryId);
+            iconQueueCv_.notify_one();
+        }
+    }
+    return hasIcon;
+}
+
 bool AppIndexer::LaunchEntry(uint32_t entryId, bool runAsAdmin) {
     std::shared_ptr<AppEntry> target;
     {
@@ -974,7 +1194,10 @@ bool AppIndexer::LaunchEntry(uint32_t entryId, bool runAsAdmin) {
     IncrementUsageCount(usageKey);
 
     if (target->kind == EntryKind::Settings) {
-        const HINSTANCE res = ShellExecuteW(nullptr, L"open", target->targetUri.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        const bool isUri = (target->targetUri.find(L':') != std::wstring::npos);
+        const wchar_t* verb = (runAsAdmin && !isUri) ? L"runas" : L"open";
+        const wchar_t* params = target->targetArgs.empty() ? nullptr : target->targetArgs.c_str();
+        const HINSTANCE res = ShellExecuteW(nullptr, verb, target->targetUri.c_str(), params, nullptr, SW_SHOWNORMAL);
         return reinterpret_cast<INT_PTR>(res) > 32;
     }
 

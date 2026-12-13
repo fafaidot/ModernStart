@@ -3,6 +3,7 @@
 #include "common/Config.h"
 #include "common/Protocol.h"
 #include "shell/AppIndexer.h"
+#include "shell/AudioController.h"
 #include "shell/CompositionHost.h"
 
 #include <d2d1_1.h>
@@ -41,6 +42,8 @@ public:
     bool IsCompositionActive() const noexcept { return compHost_.IsAvailable() && mainSlot_ != nullptr; }
 
     void SetTaskbarManager(TaskbarManager* taskbarMgr) noexcept { taskbarMgr_ = taskbarMgr; }
+    void SetWidgetNotifyCallback(std::function<void(UINT, WPARAM, LPARAM)> cb) { widgetNotifyCb_ = std::move(cb); }
+    AppIndexer* Indexer() noexcept { return &indexer_; }
     void SetRefreshStartCacheCallback(std::function<void()> cb) { refreshStartCacheCb_ = std::move(cb); }
     ID3D11Device* D3DDevice() const noexcept { return d3dDevice_.Get(); }
     ID2D1DeviceContext* D2DContext() const noexcept { return d2dCtx_.Get(); }
@@ -171,6 +174,8 @@ private:
     LRESULT HandlePowerMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleContextMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandlePropertiesMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK VolumeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleVolumeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool InitDeviceIndependent();
     bool InitSurface(HWND hwnd, int widthPx, int heightPx, float radiusDip,
@@ -204,6 +209,12 @@ private:
     void RenderPowerPopup();
     void RenderContextPopup();
     void RenderPropertiesPopup();
+    void RenderVolumeOsd();
+    void ShowVolumeOsd(int stepDelta, bool toggleMute, float directScalar = -1.0f);
+    void ToggleVolumeExpanded();
+    void RefreshVolumeAudioLists();
+    float ComputeVolumeTargetHeightDip() const;
+    void PositionVolumeWindow();
 
     void DrawMagnifier(ID2D1DeviceContext* dc, D2D1_POINT_2F center, float radius, ID2D1Brush* brush);
     void DrawCloseIcon(ID2D1DeviceContext* dc, D2D1_POINT_2F center, float halfSize, ID2D1Brush* brush);
@@ -246,6 +257,7 @@ private:
     HWND powerHwnd_ = nullptr;
     HWND contextHwnd_ = nullptr;
     HWND propertiesHwnd_ = nullptr;
+    HWND volumeHwnd_ = nullptr;
 
     bool IsCenterMode() const noexcept { return config_.position == MenuPosition::Center; }
     bool IsTopMode() const noexcept {
@@ -308,6 +320,13 @@ private:
     std::unique_ptr<CompositionWindowSlot> propsSlot_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> propsTargetBitmap_;
 
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> volumeSwapChain_;
+    Microsoft::WRL::ComPtr<IDCompositionTarget> volumeCompTarget_;
+    Microsoft::WRL::ComPtr<IDCompositionVisual> volumeCompVisual_;
+    Microsoft::WRL::ComPtr<IDCompositionEffectGroup> volumeEffectGroup_;
+    std::unique_ptr<CompositionWindowSlot> volumeSlot_;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> volumeTargetBitmap_;
+
     // Typography
     Microsoft::WRL::ComPtr<IDWriteTextFormat> inputFont_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> heroTitleFont_;
@@ -358,6 +377,7 @@ private:
     int propsActiveTab_ = 0; // 0 = Start Menu, 1 = Taskbar
 
     TaskbarManager* taskbarMgr_ = nullptr;
+    std::function<void(UINT, WPARAM, LPARAM)> widgetNotifyCb_;
     TaskbarConfig standaloneTaskbarCfg_{};
     std::function<void()> refreshStartCacheCb_;
 
@@ -428,6 +448,28 @@ private:
     double contextHoverAnimStart_ = 0.0;
     float contextHoverAlpha_ = 0.0f;
     bool contextHoverInitialized_ = false;
+
+    // Custom Volume OSD animation & state
+    AnimPhase volumePhase_ = AnimPhase::Hidden;
+    double volumePhaseStart_ = 0.0;
+    double volumeLastActivitySec_ = 0.0;
+    float volumeFade_ = 0.0f;
+    float volumeSlideYDip_ = 0.0f;
+    float volumeCurHeightDip_ = 46.0f;
+    float volumeTargetHeightDip_ = 46.0f;
+    float volumeExpandBlend_ = 0.0f;
+    float volumeTargetLevel_ = 0.5f;
+    float volumeDisplayLevel_ = 0.5f;
+    bool volumeMuted_ = false;
+    bool volumeExpanded_ = false;
+    bool volumeHovered_ = false;
+    int volumeHoverRow_ = -1;      // -1 none, -2 expand btn, -3 master mute, 0..N device, 100+ session
+    int volumeDragTarget_ = -1;    // -1 none, 0 master, 100+i session i
+    int volumeDpi_ = 96;
+    int volumeAnchorCenterXPx_ = 0;
+    int volumeAnchorBottomPx_ = 0;
+    std::vector<AudioDeviceItem> volumeDevices_;
+    std::vector<AudioSessionItem> volumeSessions_;
 
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kCrashGuardTimerId = 2;

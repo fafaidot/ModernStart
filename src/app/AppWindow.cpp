@@ -1,5 +1,6 @@
 #include "app/AppWindow.h"
 
+#include "app/DwmCornerManager.h"
 #include "app/ServiceManager.h"
 #include "common/AppResources.h"
 #include "common/LogoLoader.h"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
+#include <thread>
 #include <unordered_map>
 
 namespace nsm {
@@ -28,14 +30,17 @@ constexpr float kMinWinWidthDip = 640.0f;
 constexpr float kMinWinHeightDip = 460.0f;
 constexpr float kCaptionBtnWDip = 46.0f;
 constexpr float kCaptionBtnHDip = 36.0f;
-constexpr float kTitleDragHDip = 38.0f;
-constexpr float kTopNavHDip = 54.0f;
+constexpr float kTitleDragHDip = 40.0f;
+constexpr float kTopNavHDip = 52.0f;
 constexpr float kTopChromeHDip = kTitleDragHDip + kTopNavHDip;
 constexpr float kFooterHDip = 0.0f;
 constexpr float kCardRadiusDip = 24.0f;
 constexpr float kResizeBorderDip = 6.0f;
 constexpr UINT_PTR kStatusTimerId = 201;
 constexpr UINT_PTR kAnimTimerId = 202;
+constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 102;
+constexpr UINT WM_APP_UPDATE_DL_DONE = WM_APP + 103;
+constexpr UINT WM_APP_DWM_ACTION_DONE = WM_APP + 104;
 
 D2D1_COLOR_F Rgba(uint8_t r, uint8_t g, uint8_t b, float a) {
     return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, std::clamp(a, 0.0f, 1.0f));
@@ -124,6 +129,30 @@ constexpr const wchar_t* kSearchModeNames[3] = {
     L"Hidden", L"Icon", L"Box"
 };
 
+constexpr const wchar_t* kWidgetLayoutNames[3] = {
+    L"Row", L"Column", L"Grid"
+};
+
+constexpr const wchar_t* kWidgetBackdropNames[3] = {
+    L"None", L"Pill", L"Tiles"
+};
+
+constexpr const wchar_t* kWidgetShadowNames[4] = {
+    L"None", L"Ground", L"Ambient", L"Both"
+};
+
+constexpr const wchar_t* kClockFontNames[3] = {
+    L"Sans", L"Serif", L"Mono"
+};
+
+constexpr const wchar_t* kCornerPresetNames[4] = {
+    L"Sharp (0)", L"Subtle (6)", L"Soft (12)", L"Pill (20)"
+};
+
+constexpr const wchar_t* kMaxCornerModeNames[3] = {
+    L"Square", L"Snapped", L"Snapped & Max"
+};
+
 int CornerStyleIndex(float radiusDip) {
     if (radiusDip <= 2.0f) return 0;
     if (radiusDip <= 6.0f) return 1;
@@ -158,6 +187,10 @@ AppWindow::AppWindow() {
     menuCfg_.LoadFromRegistry();
     tbCfg_.LoadFromRegistry();
     ctxCfg_.LoadFromRegistry();
+    widgetCfg_.LoadFromRegistry();
+    selectedBarIdx_ = 0;
+    barCfg_.LoadFromRegistry(selectedBarIdx_);
+    cornersCfg_.LoadFromRegistry();
 }
 
 AppWindow::~AppWindow() {
@@ -182,7 +215,7 @@ AppWindow::Palette AppWindow::PaletteForTheme(ThemePreset) {
             27, 29, 34,    // raised / hover (#1B1D22)
             34, 36, 41,    // border (#222429)
             244, 244, 245, // text (#F4F4F5)
-            138, 141, 150, // muted (#8A8D96)
+            161, 164, 173, // muted (#A1A4AD)
             244, 244, 245, // accent (#F4F4F5 monochrome white)
             255};
 }
@@ -258,6 +291,28 @@ void AppWindow::LoadInstalledApps(bool forceReload) {
         RegCloseKey(hPin);
     }
 
+    // Read widget apps & order for selectedBarIdx_
+    std::unordered_map<std::wstring, uint32_t> widgetKeys;
+    HKEY hWdg = nullptr;
+    const std::wstring wdgSubkey = std::wstring(kRegistrySubkey) + L"\\" + AppBarConfig::AppsSubkeyName(selectedBarIdx_);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, wdgSubkey.c_str(), 0, KEY_READ, &hWdg) == ERROR_SUCCESS) {
+        DWORD idx = 0;
+        wchar_t valName[512]{};
+        DWORD valNameLen = 512;
+        DWORD valType = 0;
+        DWORD valData = 0;
+        DWORD valSize = sizeof(valData);
+        while (RegEnumValueW(hWdg, idx++, valName, &valNameLen, nullptr, &valType,
+                             reinterpret_cast<LPBYTE>(&valData), &valSize) == ERROR_SUCCESS) {
+            if (valType == REG_DWORD && valData != 0) {
+                widgetKeys[valName] = valData;
+            }
+            valNameLen = 512;
+            valSize = sizeof(valData);
+        }
+        RegCloseKey(hWdg);
+    }
+
     // Read custom icon overrides from HKCU\Software\ModernStart\CustomIcons
     std::unordered_map<std::wstring, bool> customIconKeys;
     HKEY hIcon = nullptr;
@@ -300,6 +355,11 @@ void AppWindow::LoadInstalledApps(bool forceReload) {
                     if (pit != pinnedKeys.end()) {
                         entry.pinned = true;
                         entry.pinOrder = pit->second;
+                    }
+                    auto wit = widgetKeys.find(entry.regKey);
+                    if (wit != widgetKeys.end()) {
+                        entry.widgetPinned = true;
+                        entry.widgetOrder = wit->second;
                     }
                     entry.hasCustomIcon = (customIconKeys.find(entry.regKey) != customIconKeys.end());
 
@@ -422,6 +482,144 @@ void AppWindow::ClearAllPinnedApps() {
     Render();
 }
 
+void AppWindow::ReloadWidgetAppsSelection() {
+    std::unordered_map<std::wstring, uint32_t> widgetKeys;
+    HKEY hWdg = nullptr;
+    const std::wstring wdgSubkey = std::wstring(kRegistrySubkey) + L"\\" + AppBarConfig::AppsSubkeyName(selectedBarIdx_);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, wdgSubkey.c_str(), 0, KEY_READ, &hWdg) == ERROR_SUCCESS) {
+        DWORD idx = 0;
+        wchar_t valName[512]{};
+        DWORD valNameLen = 512;
+        DWORD valType = 0;
+        DWORD valData = 0;
+        DWORD valSize = sizeof(valData);
+        while (RegEnumValueW(hWdg, idx++, valName, &valNameLen, nullptr, &valType,
+                             reinterpret_cast<LPBYTE>(&valData), &valSize) == ERROR_SUCCESS) {
+            if (valType == REG_DWORD && valData != 0) {
+                widgetKeys[valName] = valData;
+            }
+            valNameLen = 512;
+            valSize = sizeof(valData);
+        }
+        RegCloseKey(hWdg);
+    }
+    for (auto& app : installedApps_) {
+        auto wit = widgetKeys.find(app.regKey);
+        if (wit != widgetKeys.end()) {
+            app.widgetPinned = true;
+            app.widgetOrder = wit->second;
+        } else {
+            app.widgetPinned = false;
+            app.widgetOrder = 0;
+        }
+    }
+}
+
+void AppWindow::SelectWidgetBar(int barIdx) {
+    selectedBarIdx_ = std::clamp(barIdx, 0, std::max(0, widgetCfg_.appBarCount - 1));
+    barCfg_.LoadFromRegistry(selectedBarIdx_);
+    if (appsLoaded_) {
+        ReloadWidgetAppsSelection();
+    }
+    Render();
+}
+
+void AppWindow::SaveWidgetAppsToRegistry() {
+    const std::wstring subkey = std::wstring(kRegistrySubkey) + L"\\" + AppBarConfig::AppsSubkeyName(selectedBarIdx_);
+    RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str());
+
+    std::vector<InstalledAppItem*> selected;
+    for (auto& app : installedApps_) {
+        if (app.widgetPinned) selected.push_back(&app);
+    }
+    std::stable_sort(selected.begin(), selected.end(), [](const InstalledAppItem* a, const InstalledAppItem* b) {
+        if (a->widgetOrder != b->widgetOrder) return a->widgetOrder < b->widgetOrder;
+        return a->titleLower < b->titleLower;
+    });
+
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        DWORD order = 1;
+        for (auto* app : selected) {
+            app->widgetOrder = order;
+            RegSetValueExW(hKey, app->regKey.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&order), sizeof(order));
+            ++order;
+        }
+        RegCloseKey(hKey);
+    }
+}
+
+void AppWindow::ToggleWidgetApp(int appIndex) {
+    if (appIndex < 0 || appIndex >= static_cast<int>(installedApps_.size())) return;
+    auto& app = installedApps_[static_cast<size_t>(appIndex)];
+    app.widgetPinned = !app.widgetPinned;
+    if (app.widgetPinned) {
+        uint32_t maxOrder = 0;
+        for (const auto& a : installedApps_) {
+            if (a.widgetPinned && &a != &app && a.widgetOrder > maxOrder) maxOrder = a.widgetOrder;
+        }
+        app.widgetOrder = maxOrder + 1;
+        if (!widgetCfg_.enabled) {
+            widgetCfg_.enabled = true;
+            widgetCfg_.SaveToRegistry(false);
+        }
+        if (!barCfg_.enabled) {
+            barCfg_.enabled = true;
+            barCfg_.SaveToRegistry(selectedBarIdx_, false);
+        }
+    } else {
+        app.widgetOrder = 0;
+    }
+    SaveWidgetAppsToRegistry();
+    ServiceManager::SignalLiveConfigReload(false);
+    ShowToast(app.widgetPinned ? (L"Added " + app.title + L" to App Bar " + std::to_wstring(selectedBarIdx_ + 1) + L".")
+                               : (L"Removed " + app.title + L" from App Bar " + std::to_wstring(selectedBarIdx_ + 1) + L"."));
+    Render();
+}
+
+void AppWindow::MoveWidgetApp(int appIndex, int delta) {
+    if (appIndex < 0 || appIndex >= static_cast<int>(installedApps_.size())) return;
+    if (!installedApps_[static_cast<size_t>(appIndex)].widgetPinned) return;
+
+    std::vector<int> ordered;
+    for (int i = 0; i < static_cast<int>(installedApps_.size()); ++i) {
+        if (installedApps_[static_cast<size_t>(i)].widgetPinned) ordered.push_back(i);
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [&](int a, int b) {
+        const auto& ia = installedApps_[static_cast<size_t>(a)];
+        const auto& ib = installedApps_[static_cast<size_t>(b)];
+        if (ia.widgetOrder != ib.widgetOrder) return ia.widgetOrder < ib.widgetOrder;
+        return ia.titleLower < ib.titleLower;
+    });
+
+    int pos = -1;
+    for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
+        if (ordered[static_cast<size_t>(i)] == appIndex) { pos = i; break; }
+    }
+    const int targetPos = pos + delta;
+    if (pos < 0 || targetPos < 0 || targetPos >= static_cast<int>(ordered.size())) return;
+
+    std::swap(ordered[static_cast<size_t>(pos)], ordered[static_cast<size_t>(targetPos)]);
+    for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
+        installedApps_[static_cast<size_t>(ordered[static_cast<size_t>(i)])].widgetOrder = static_cast<uint32_t>(i + 1);
+    }
+    SaveWidgetAppsToRegistry();
+    ServiceManager::SignalLiveConfigReload(false);
+    Render();
+}
+
+void AppWindow::ClearAllWidgetApps() {
+    const std::wstring subkey = std::wstring(kRegistrySubkey) + L"\\" + AppBarConfig::AppsSubkeyName(selectedBarIdx_);
+    RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str());
+    for (auto& app : installedApps_) {
+        app.widgetPinned = false;
+        app.widgetOrder = 0;
+    }
+    ServiceManager::SignalLiveConfigReload(false);
+    ShowToast(L"Cleared all desktop widget apps.");
+    Render();
+}
+
 bool AppWindow::InitDeviceResources() {
     D3D_FEATURE_LEVEL fl{};
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -475,16 +673,16 @@ bool AppWindow::InitDeviceResources() {
         }
     };
 
-    makeFmt(L"Segoe UI Variable Display", 17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtBrand_);
-    makeFmt(L"Segoe UI Variable Display", 23.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtPageTitle_);
+    makeFmt(L"Segoe UI Variable Display", 16.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtBrand_);
+    makeFmt(L"Segoe UI Variable Display", 24.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtPageTitle_);
     makeFmt(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, fmtSubtitle_);
     makeFmt(L"Segoe UI Variable Text", 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtSection_);
-    makeFmt(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, fmtNav_);
-    makeFmt(L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, fmtLabel_);
-    makeFmt(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, fmtValue_);
-    makeFmt(L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, fmtChip_);
+    makeFmt(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, fmtNav_);
+    makeFmt(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, fmtLabel_);
+    makeFmt(L"Segoe UI Variable Text", 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, fmtValue_);
+    makeFmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, fmtChip_);
     makeFmt(L"Segoe UI Variable Text", 12.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, fmtSmall_);
-    makeFmt(L"Segoe UI Variable Text", 11.5f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, fmtMini_);
+    makeFmt(L"Segoe UI Variable Text", 11.0f, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, fmtMini_);
 
     return true;
 }
@@ -539,7 +737,7 @@ bool AppWindow::InitSurface() {
         compHost_.CreateWindowSlot(
             hwnd_, swapChain_.Get(),
             static_cast<float>(wPx), static_cast<float>(hPx),
-            0.0f, BackdropStyle::Solid, compSlot_);
+            0.0f, appAcrylicBg_ ? BackdropStyle::Acrylic : BackdropStyle::Solid, compSlot_);
     } else if (dcompDevice_) {
         dcompDevice_->CreateTargetForHwnd(hwnd_, FALSE, compTarget_.GetAddressOf());
         dcompDevice_->CreateVisual(compVisual_.GetAddressOf());
@@ -559,7 +757,7 @@ bool AppWindow::ResizeSurface(int wPx, int hPx) {
 
     if (wPx == surfaceWidthPx_ && hPx == surfaceHeightPx_) {
         if (compHost_.IsAvailable() && compSlot_) {
-            compHost_.UpdateSlot(compSlot_.get(), BackdropStyle::Solid,
+            compHost_.UpdateSlot(compSlot_.get(), appAcrylicBg_ ? BackdropStyle::Acrylic : BackdropStyle::Solid,
                                  static_cast<float>(wPx), static_cast<float>(hPx), 0.0f, 1.0f);
         }
         return true;
@@ -588,7 +786,7 @@ bool AppWindow::ResizeSurface(int wPx, int hPx) {
     surfaceHeightPx_ = hPx;
 
     if (compHost_.IsAvailable() && compSlot_) {
-        compHost_.UpdateSlot(compSlot_.get(), BackdropStyle::Solid,
+        compHost_.UpdateSlot(compSlot_.get(), appAcrylicBg_ ? BackdropStyle::Acrylic : BackdropStyle::Solid,
                              static_cast<float>(wPx), static_cast<float>(hPx), 0.0f, 1.0f);
     } else if (dcompDevice_) {
         dcompDevice_->Commit();
@@ -605,26 +803,52 @@ void AppWindow::ApplyWindowAttributes() {
     MARGINS margins{-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd_, &margins);
 
-    const BOOL useHostBackdrop = FALSE;
+    const BOOL useHostBackdrop = (appAcrylicBg_ && compHost_.IsAvailable()) ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &useHostBackdrop, sizeof(useHostBackdrop));
     const DWM_WINDOW_CORNER_PREFERENCE roundCorner = DWMWCP_ROUND;
     DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &roundCorner, sizeof(roundCorner));
-    const DWM_SYSTEMBACKDROP_TYPE noBackdrop = DWMSBT_NONE;
-    DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &noBackdrop, sizeof(noBackdrop));
+    const DWM_SYSTEMBACKDROP_TYPE backdropAttr = appAcrylicBg_
+        ? (compHost_.IsAvailable() ? DWMSBT_NONE : DWMSBT_TRANSIENTWINDOW)
+        : DWMSBT_NONE;
+    DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &backdropAttr, sizeof(backdropAttr));
     const COLORREF borderCol = RGB(pal.borderR, pal.borderG, pal.borderB);
     DwmSetWindowAttribute(hwnd_, DWMWA_BORDER_COLOR, &borderCol, sizeof(borderCol));
 
     if (compHost_.IsAvailable() && compSlot_) {
         const float wPx = static_cast<float>(std::max(1, surfaceWidthPx_));
         const float hPx = static_cast<float>(std::max(1, surfaceHeightPx_));
-        compHost_.UpdateSlot(compSlot_.get(), BackdropStyle::Solid, wPx, hPx, 0.0f, 1.0f);
+        compHost_.UpdateSlot(compSlot_.get(), appAcrylicBg_ ? BackdropStyle::Acrylic : BackdropStyle::Solid,
+                             wPx, hPx, 0.0f, 1.0f);
+    }
+}
+
+void AppWindow::LoadAppPrefs() {
+    appAcrylicBg_ = true;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\ModernStart", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        DWORD val = 1;
+        DWORD cb = sizeof(val);
+        if (RegQueryValueExW(key, L"AppAcrylicBg", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &cb) == ERROR_SUCCESS) {
+            appAcrylicBg_ = (val != 0);
+        }
+        RegCloseKey(key);
+    }
+}
+
+void AppWindow::SaveAppPrefs() const {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ModernStart", 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        const DWORD val = appAcrylicBg_ ? 1u : 0u;
+        RegSetValueExW(key, L"AppAcrylicBg", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        RegCloseKey(key);
     }
 }
 
 bool AppWindow::Create(HINSTANCE hInstance, int initialTab) {
     hInstance_ = hInstance;
-    activeTab_ = std::clamp(initialTab, 0, 4);
-    for (int i = 0; i < 5; ++i) {
+    LoadAppPrefs();
+    activeTab_ = std::clamp(initialTab, 0, 6);
+    for (int i = 0; i < 7; ++i) {
         tabActiveBlend_[i] = (i == activeTab_) ? 1.0f : 0.0f;
     }
     navIndInitialized_ = false;
@@ -689,14 +913,57 @@ bool AppWindow::Create(HINSTANCE hInstance, int initialTab) {
     tbCfg_.SyncSystemSettingsFromOS();
     RefreshLiveStatus(true);
 
-    if (activeTab_ == 1) {
+    if (activeTab_ == 1 || activeTab_ == 3) {
         LoadInstalledApps();
     }
     SetTimer(hwnd_, kStatusTimerId, 1500, nullptr);
     ShowWindow(hwnd_, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd_);
     Render();
+    StartUpdateCheck(false);
     return true;
+}
+
+void AppWindow::StartUpdateCheck(bool userInitiated) {
+    if (updateChecking_ || updateDownloading_ || !hwnd_) return;
+    updateChecking_ = true;
+    updateUserInitiated_ = userInitiated;
+    updateStatusText_ = L"Checking GitHub releases...";
+    if (activeTab_ == 6) Render();
+
+    HWND targetHwnd = hwnd_;
+    std::thread([this, targetHwnd]() {
+        ServiceManager::UpdateCheckResult res = ServiceManager::CheckForGitHubUpdate();
+        {
+            std::lock_guard<std::mutex> lock(updateMutex_);
+            pendingUpdateResult_ = std::move(res);
+        }
+        if (IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_UPDATE_CHECK_DONE, 0, 0);
+        }
+    }).detach();
+}
+
+void AppWindow::StartUpdateDownload() {
+    if (updateDownloading_ || !updateAvailable_ || updateDownloadUrl_.empty() || !hwnd_) return;
+    updateDownloading_ = true;
+    updateStatusText_ = L"Downloading " + updateLatestVer_ + L"...";
+    Render();
+
+    HWND targetHwnd = hwnd_;
+    std::wstring url = updateDownloadUrl_;
+    std::thread([this, targetHwnd, url]() {
+        std::wstring err;
+        const bool ok = ServiceManager::DownloadAndLaunchUpdate(url, &err);
+        {
+            std::lock_guard<std::mutex> lock(updateMutex_);
+            pendingDownloadOk_ = ok;
+            pendingDownloadErr_ = std::move(err);
+        }
+        if (IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_UPDATE_DL_DONE, 0, 0);
+        }
+    }).detach();
 }
 
 void AppWindow::Destroy() {
@@ -768,7 +1035,7 @@ void AppWindow::StepAnimations() {
         }
     }
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 7; ++i) {
         const float target = (i == activeTab_) ? 1.0f : 0.0f;
         if (std::abs(tabActiveBlend_[i] - target) > 0.005f) {
             tabActiveBlend_[i] += (target - tabActiveBlend_[i]) * medEase;
@@ -788,6 +1055,7 @@ void AppWindow::StepAnimations() {
     auto targetSwitchVal = [&](ControlId id, bool& outVal) -> bool {
         switch (id) {
         case ControlId::SmEnabled: outVal = menuCfg_.enabled; return true;
+        case ControlId::SmAutoTheme: outVal = menuCfg_.autoTheme; return true;
         case ControlId::TbEnabled: outVal = tbCfg_.enabled; return true;
         case ControlId::TbSyncMenu: outVal = tbCfg_.syncWithMenu; return true;
         case ControlId::TbScrollVolume: outVal = tbCfg_.scrollVolume; return true;
@@ -804,6 +1072,26 @@ void AppWindow::StepAnimations() {
         case ControlId::SmPinnedLabels: outVal = menuCfg_.showPinnedLabels; return true;
         case ControlId::SmPinnedHoverBg: outVal = menuCfg_.showPinnedHoverBg; return true;
         case ControlId::SmSearchFiles: outVal = menuCfg_.searchFiles; return true;
+        case ControlId::WdgEnabled: outVal = widgetCfg_.enabled; return true;
+        case ControlId::WdgSnapGrid: outVal = widgetCfg_.snapToGrid; return true;
+        case ControlId::WdgAppsEnabled: outVal = barCfg_.enabled; return true;
+        case ControlId::WdgSeparate: outVal = barCfg_.separateMode; return true;
+        case ControlId::WdgShowDividers: outVal = barCfg_.showDividers; return true;
+        case ControlId::WdgShowLabels: outVal = barCfg_.showLabels; return true;
+        case ControlId::WdgLockPos: outVal = barCfg_.lockPosition; return true;
+        case ControlId::WdgClockEnabled: outVal = widgetCfg_.clockWidgetEnabled; return true;
+        case ControlId::WdgClock24Hour: outVal = widgetCfg_.clock24Hour; return true;
+        case ControlId::WdgClockSeconds: outVal = widgetCfg_.clockShowSeconds; return true;
+        case ControlId::WdgClockGreeting: outVal = widgetCfg_.clockShowGreeting; return true;
+        case ControlId::WdgClockDate: outVal = widgetCfg_.clockShowDate; return true;
+        case ControlId::WdgClockShowBg: outVal = widgetCfg_.clockShowBg; return true;
+        case ControlId::SvcAppAcrylicBg: outVal = appAcrylicBg_; return true;
+        case ControlId::WdgSysMonEnabled: outVal = widgetCfg_.sysMonEnabled; return true;
+        case ControlId::WdgSysMonCpu: outVal = widgetCfg_.sysMonShowCpu; return true;
+        case ControlId::WdgSysMonRam: outVal = widgetCfg_.sysMonShowRam; return true;
+        case ControlId::WdgSysMonBattery: outVal = widgetCfg_.sysMonShowBattery; return true;
+        case ControlId::WdgSysMonShowBg: outVal = widgetCfg_.sysMonShowBg; return true;
+        case ControlId::CorEnabled: outVal = cornersCfg_.enabled; return true;
         default: return false;
         }
     };
@@ -829,7 +1117,7 @@ void AppWindow::StepAnimations() {
 }
 
 void AppWindow::SwitchTab(int tab) {
-    const int clamped = std::clamp(tab, 0, 4);
+    const int clamped = std::clamp(tab, 0, 6);
     if (hwnd_) {
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);
@@ -839,17 +1127,17 @@ void AppWindow::SwitchTab(int tab) {
         scrollYDip_ = 0.0f;
         appFilterFocused_ = false;
         contentSlideY_ = 10.0f;
-        if (activeTab_ == 1) {
+        if (activeTab_ == 1 || activeTab_ == 3) {
             LoadInstalledApps();
         } else if (activeTab_ == 2) {
             tbCfg_.SyncSystemSettingsFromOS();
-        } else if (activeTab_ == 0 || activeTab_ == 4) {
-            RefreshLiveStatus(activeTab_ == 4);
+        } else if (activeTab_ == 0 || activeTab_ == 5 || activeTab_ == 6) {
+            RefreshLiveStatus(activeTab_ == 6);
         }
         StartAnimTimer();
         Render();
     } else if (hwnd_) {
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 7; ++i) {
             tabActiveBlend_[i] = (i == activeTab_) ? 1.0f : 0.0f;
         }
         navIndInitialized_ = false;
@@ -864,10 +1152,43 @@ void AppWindow::RefreshLiveStatus(bool checkScheduledTask) {
     }
     appInstalled_ = ServiceManager::IsInstalled();
     shellActive_ = ServiceManager::IsShellActive();
+    dwmActive_ = DwmCornerManager::IsDwmHookActive();
+    dwmSymbolsCached_ = DwmCornerManager::AreSymbolsCached();
     hasDiag_ = shellActive_ && ServiceManager::ReadDiagSnapshot(diag_);
 }
 
-void AppWindow::CommitChanges(bool saveMenu, bool saveTaskbar, bool saveCtx, bool applyOsSettings, bool immediateSignal) {
+void AppWindow::StartDwmAction(bool inject) {
+    if (dwmBusy_ || !hwnd_) return;
+    dwmBusy_ = true;
+    dwmStatusMsg_ = inject ? L"Resolving uDWM.dll symbols & attaching to dwm.exe..." : L"Unloading from dwm.exe...";
+    Render();
+
+    const WindowCornersConfig cfgCopy = cornersCfg_;
+    HWND targetHwnd = hwnd_;
+    std::thread([this, targetHwnd, inject, cfgCopy]() {
+        std::wstring err;
+        bool ok = false;
+        if (inject) {
+            ok = DwmCornerManager::InjectDwmDll(cfgCopy, true, &err);
+        } else {
+            ok = DwmCornerManager::UnloadDwmDll(true, &err);
+        }
+        {
+            std::lock_guard<std::mutex> lock(dwmMutex_);
+            pendingDwmOk_ = ok;
+            pendingDwmInject_ = inject;
+            pendingDwmMsg_ = ok
+                ? (inject ? L"Attached to dwm.exe. Window corner radius is live." : L"Unloaded from dwm.exe. Default corners restored.")
+                : (err.empty() ? (inject ? L"Failed to attach to dwm.exe." : L"Failed to unload from dwm.exe.") : err);
+        }
+        if (IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_DWM_ACTION_DONE, 0, 0);
+        }
+    }).detach();
+}
+
+void AppWindow::CommitChanges(bool saveMenu, bool saveTaskbar, bool saveCtx, bool applyOsSettings, bool immediateSignal,
+                              bool saveWidgets, bool saveBar, bool savePositions, bool saveCorners) {
     if (saveMenu) {
         menuCfg_.Clamp();
         menuCfg_.SaveToRegistry();
@@ -883,6 +1204,26 @@ void AppWindow::CommitChanges(bool saveMenu, bool saveTaskbar, bool saveCtx, boo
     if (saveCtx) {
         ctxCfg_.Clamp();
         ctxCfg_.SaveToRegistry();
+    }
+    if (saveWidgets) {
+        widgetCfg_.Clamp();
+        widgetCfg_.SaveToRegistry(savePositions);
+    }
+    if (saveBar) {
+        barCfg_.Clamp();
+        barCfg_.SaveToRegistry(selectedBarIdx_, savePositions);
+    }
+    if (saveCorners) {
+        cornersCfg_.Clamp();
+        cornersCfg_.SaveToRegistry();
+        const ULONGLONG now = GetTickCount64();
+        if (immediateSignal || (now - lastDragSignalTick_ >= 24)) {
+            lastDragSignalTick_ = now;
+            DwmCornerManager::SyncConfigAndNotify(cornersCfg_);
+        }
+        if (!saveMenu && !saveTaskbar && !saveCtx && !saveWidgets && !saveBar) {
+            return;
+        }
     }
 
     const ULONGLONG now = GetTickCount64();
@@ -954,6 +1295,12 @@ bool AppWindow::ExportSettingsToIni() {
     WriteIniInt(p, L"ContextMenu", L"HoverRadiusDip", static_cast<int>(std::lround(ctxCfg_.hoverRadiusDip)));
     WriteIniInt(p, L"ContextMenu", L"Density", ctxCfg_.density);
 
+    WriteIniInt(p, L"WindowCorners", L"Enabled", cornersCfg_.enabled ? 1 : 0);
+    WriteIniInt(p, L"WindowCorners", L"RadiusPx", cornersCfg_.radiusPx);
+    WriteIniInt(p, L"WindowCorners", L"SmallRadiusPx", cornersCfg_.smallRadiusPx);
+    WriteIniInt(p, L"WindowCorners", L"TooltipRadiusPx", cornersCfg_.tooltipRadiusPx);
+    WriteIniInt(p, L"WindowCorners", L"RoundMaximized", static_cast<int>(cornersCfg_.roundMaximized));
+
     ShowToast(L"Exported settings to " + FileBaseName(fileBuf));
     Render();
     return true;
@@ -1022,7 +1369,14 @@ bool AppWindow::ImportSettingsFromIni() {
     ctxCfg_.hoverRadiusDip = static_cast<float>(readInt(L"ContextMenu", L"HoverRadiusDip", static_cast<int>(std::lround(ctxCfg_.hoverRadiusDip))));
     ctxCfg_.density = readInt(L"ContextMenu", L"Density", ctxCfg_.density);
 
-    CommitChanges(true, true, true, false, true);
+    cornersCfg_.enabled = (readInt(L"WindowCorners", L"Enabled", cornersCfg_.enabled ? 1 : 0) != 0);
+    cornersCfg_.radiusPx = readInt(L"WindowCorners", L"RadiusPx", cornersCfg_.radiusPx);
+    cornersCfg_.smallRadiusPx = readInt(L"WindowCorners", L"SmallRadiusPx", cornersCfg_.smallRadiusPx);
+    cornersCfg_.tooltipRadiusPx = readInt(L"WindowCorners", L"TooltipRadiusPx", cornersCfg_.tooltipRadiusPx);
+    cornersCfg_.roundMaximized = static_cast<MaximizedCornerMode>(
+        readInt(L"WindowCorners", L"RoundMaximized", static_cast<int>(cornersCfg_.roundMaximized)));
+
+    CommitChanges(true, true, true, false, true, false, false, false, true);
     ShowToast(L"Imported settings from " + FileBaseName(fileBuf));
     Render();
     return true;
@@ -1050,34 +1404,44 @@ void AppWindow::DrawNavIcon(ID2D1SolidColorBrush* br, int tabIdx, float cx, floa
             for (int c = 0; c < 2; ++c) {
                 const float x0 = cx - 6.0f + c * 7.0f;
                 const float y0 = cy - 6.0f + r * 7.0f;
-                d2dCtx_->DrawRectangle(D2D1::RectF(x0, y0, x0 + 5.0f, y0 + 5.0f), br, 1.3f);
+                d2dCtx_->DrawRectangle(D2D1::RectF(x0, y0, x0 + 5.0f, y0 + 5.0f), br, 1.4f);
             }
         }
     } else if (tabIdx == 1) {
         // Start Menu: panel + search bar + rows
-        d2dCtx_->DrawRectangle(D2D1::RectF(cx - 6.5f, cy - 6.5f, cx + 6.5f, cy + 6.5f), br, 1.3f);
-        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.5f, cy - 2.5f), D2D1::Point2F(cx + 3.5f, cy - 2.5f), br, 1.3f);
-        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.5f, cy + 1.0f), D2D1::Point2F(cx + 2.0f, cy + 1.0f), br, 1.2f);
-        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.5f, cy + 4.0f), D2D1::Point2F(cx + 3.5f, cy + 4.0f), br, 1.2f);
+        d2dCtx_->DrawRectangle(D2D1::RectF(cx - 6.5f, cy - 6.5f, cx + 6.5f, cy + 6.5f), br, 1.4f);
+        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.5f, cy - 2.5f), D2D1::Point2F(cx + 3.5f, cy - 2.5f), br, 1.4f);
+        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.5f, cy + 1.0f), D2D1::Point2F(cx + 2.0f, cy + 1.0f), br, 1.4f);
+        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.5f, cy + 4.0f), D2D1::Point2F(cx + 3.5f, cy + 4.0f), br, 1.4f);
     } else if (tabIdx == 2) {
         // Taskbar: screen frame + bottom dock
-        d2dCtx_->DrawRectangle(D2D1::RectF(cx - 7.0f, cy - 5.5f, cx + 7.0f, cy + 5.5f), br, 1.3f);
-        d2dCtx_->DrawLine(D2D1::Point2F(cx - 6.5f, cy + 2.0f), D2D1::Point2F(cx + 6.5f, cy + 2.0f), br, 1.2f);
+        d2dCtx_->DrawRectangle(D2D1::RectF(cx - 7.0f, cy - 5.5f, cx + 7.0f, cy + 5.5f), br, 1.4f);
+        d2dCtx_->DrawLine(D2D1::Point2F(cx - 6.5f, cy + 2.0f), D2D1::Point2F(cx + 6.5f, cy + 2.0f), br, 1.4f);
         for (int i = -1; i <= 1; ++i) {
             d2dCtx_->FillRectangle(D2D1::RectF(cx + i * 3.2f - 0.8f, cy + 3.2f, cx + i * 3.2f + 0.8f, cy + 4.6f), br);
         }
     } else if (tabIdx == 3) {
+        // Widgets: 3 floating rounded widget tiles
+        d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy - 6.0f, cx + 6.5f, cy - 0.5f), 2.0f, 2.0f), br, 1.4f);
+        d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy + 1.5f, cx - 0.5f, cy + 6.5f), 1.8f, 1.8f), br, 1.4f);
+        d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + 1.5f, cy + 1.5f, cx + 6.5f, cy + 6.5f), 1.8f, 1.8f), br, 1.4f);
+    } else if (tabIdx == 4) {
         // Context Menus: menu frame + highlighted line
-        d2dCtx_->DrawRectangle(D2D1::RectF(cx - 5.5f, cy - 6.5f, cx + 5.5f, cy + 6.5f), br, 1.3f);
+        d2dCtx_->DrawRectangle(D2D1::RectF(cx - 5.5f, cy - 6.5f, cx + 5.5f, cy + 6.5f), br, 1.4f);
         d2dCtx_->FillRectangle(D2D1::RectF(cx - 3.5f, cy - 1.5f, cx + 3.5f, cy + 1.5f), br);
-        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.0f, cy - 4.0f), D2D1::Point2F(cx + 3.0f, cy - 4.0f), br, 1.1f);
-        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.0f, cy + 4.0f), D2D1::Point2F(cx + 2.0f, cy + 4.0f), br, 1.1f);
+        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.0f, cy - 4.0f), D2D1::Point2F(cx + 3.0f, cy - 4.0f), br, 1.4f);
+        d2dCtx_->DrawLine(D2D1::Point2F(cx - 3.0f, cy + 4.0f), D2D1::Point2F(cx + 2.0f, cy + 4.0f), br, 1.4f);
+    } else if (tabIdx == 5) {
+        // Window Corners: rounded window frame with bold corner radius indicator
+        d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.5f, cy - 6.0f, cx + 6.5f, cy + 6.0f), 4.0f, 4.0f), br, 1.5f);
+        d2dCtx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 2.8f, cy - 2.4f), 1.4f, 1.4f), br);
+        d2dCtx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.8f, cy + 2.4f), 1.4f, 1.4f), br);
     } else {
         // System: 3 precision slider bars
         const float ys[3] = {cy - 4.5f, cy, cy + 4.5f};
         const float ks[3] = {cx - 2.5f, cx + 2.5f, cx - 0.5f};
         for (int i = 0; i < 3; ++i) {
-            d2dCtx_->DrawLine(D2D1::Point2F(cx - 6.5f, ys[i]), D2D1::Point2F(cx + 6.5f, ys[i]), br, 1.2f);
+            d2dCtx_->DrawLine(D2D1::Point2F(cx - 6.5f, ys[i]), D2D1::Point2F(cx + 6.5f, ys[i]), br, 1.4f);
             d2dCtx_->FillRectangle(D2D1::RectF(ks[i] - 1.5f, ys[i] - 1.5f, ks[i] + 1.5f, ys[i] + 1.5f), br);
         }
     }
@@ -1097,13 +1461,13 @@ void AppWindow::Render() {
     d2dCtx_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     d2dCtx_->BeginDraw();
 
-    // 1. Deep obsidian full-window canvas (#080809)
-    d2dCtx_->Clear(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
+    // 1. Deep obsidian Acrylic glass canvas
+    d2dCtx_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> br;
     d2dCtx_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), br.GetAddressOf());
 
-    br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
+    br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, appAcrylicBg_ ? 0.56f : 1.0f));
     d2dCtx_->FillRectangle(D2D1::RectF(0.0f, 0.0f, W, H), br.Get());
 
     // 2. Top Header Chrome (Launch Tile logo + Brand wordmark + version on left, native window buttons on right)
@@ -1122,7 +1486,7 @@ void AppWindow::Render() {
                                       icoX + 200.0f * icoS, icoY + 232.0f * icoS),
                           36.0f * icoS, 36.0f * icoS),
         br.Get());
-    br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
+    br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, appAcrylicBg_ ? 0.56f : 1.0f));
     d2dCtx_->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(icoX + 124.0f * icoS, icoY + 48.0f * icoS,
                                       icoX + 208.0f * icoS, icoY + 132.0f * icoS),
@@ -1206,12 +1570,14 @@ void AppWindow::Render() {
     // 4. Animated Top Navigation Bar (reference-style circular icon badges + hairline connectors + gliding indicator)
     {
         struct NavEntry { ControlId id; int tab; const wchar_t* label; float approxTextW; };
-        const NavEntry navs[5] = {
+        const NavEntry navs[7] = {
             {ControlId::NavWelcome, 0, L"Overview", 66.0f},
             {ControlId::NavStartMenu, 1, L"Start Menu", 76.0f},
             {ControlId::NavTaskbar, 2, L"Taskbar", 58.0f},
-            {ControlId::NavContextMenu, 3, L"Context Menus", 102.0f},
-            {ControlId::NavAdvanced, 4, L"System", 54.0f},
+            {ControlId::NavWidgets, 3, L"Widgets", 60.0f},
+            {ControlId::NavContextMenu, 4, L"Context", 58.0f},
+            {ControlId::NavCorners, 5, L"Corners", 58.0f},
+            {ControlId::NavAdvanced, 6, L"System", 54.0f},
         };
 
         const float barTop = kTitleDragHDip;
@@ -1223,27 +1589,27 @@ void AppWindow::Render() {
         d2dCtx_->DrawLine(D2D1::Point2F(0.0f, barBot - 0.5f), D2D1::Point2F(W, barBot - 0.5f), br.Get(), 1.0f);
 
         // Compute evenly distributed tab rects across contentW (fluidly scaling for both narrow and wide windows)
-        float itemW[5]{};
+        float itemW[7]{};
         float totalItemsW = 0.0f;
-        for (int i = 0; i < 5; ++i) {
-            itemW[i] = 36.0f + navs[i].approxTextW + 10.0f;
+        for (int i = 0; i < 7; ++i) {
+            itemW[i] = 36.0f + navs[i].approxTextW + 8.0f;
             totalItemsW += itemW[i];
         }
-        float connGap = (contentW - totalItemsW) / 4.0f;
+        float connGap = (contentW - totalItemsW) / 6.0f;
         if (connGap < 6.0f) {
-            const float availForItems = std::max(260.0f, contentW - 4.0f * 6.0f);
+            const float availForItems = std::max(260.0f, contentW - 6.0f * 6.0f);
             const float scale = availForItems / totalItemsW;
             totalItemsW = 0.0f;
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 7; ++i) {
                 itemW[i] *= scale;
                 totalItemsW += itemW[i];
             }
             connGap = 6.0f;
         }
 
-        D2D1_RECT_F tabRects[5]{};
+        D2D1_RECT_F tabRects[7]{};
         float curX = contentX;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 7; ++i) {
             tabRects[i] = D2D1::RectF(curX, barTop + 6.0f, curX + itemW[i], barBot - 6.0f);
             curX += itemW[i] + connGap;
         }
@@ -1259,7 +1625,7 @@ void AppWindow::Render() {
 
         // Draw subtle horizontal connector hairlines between tabs (just like reference screenshot)
         br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 0.85f));
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             const float lx1 = tabRects[i].right + 8.0f;
             const float lx2 = tabRects[i + 1].left - 8.0f;
             if (lx2 > lx1 + 4.0f) {
@@ -1268,7 +1634,7 @@ void AppWindow::Render() {
         }
 
         // Draw each tab item
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const D2D1_RECT_F r = tabRects[i];
             const float blend = std::clamp(tabActiveBlend_[i], 0.0f, 1.0f);
             const bool hov = (hoveredId_ == navs[i].id);
@@ -1279,16 +1645,18 @@ void AppWindow::Render() {
                 d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(r, nr, nr), br.Get());
             }
 
-            // Circular icon badge: transitions smoothly from dark #17181C to crisp white #F4F4F5 when active
+            // Circular icon badge: transitions smoothly from frosted glass to crisp white #F4F4F5 when active
             const float iconCx = r.left + 16.0f;
             const float iconRadius = 13.5f;
-            const uint8_t bgR = static_cast<uint8_t>(std::lround(23.0f + (pal.accentR - 23.0f) * blend));
-            const uint8_t bgG = static_cast<uint8_t>(std::lround(24.0f + (pal.accentG - 24.0f) * blend));
-            const uint8_t bgB = static_cast<uint8_t>(std::lround(28.0f + (pal.accentB - 28.0f) * blend));
-            br->SetColor(Rgba(bgR, bgG, bgB, 1.0f));
+            const float idleAlpha = hov ? 0.14f : 0.08f;
+            const uint8_t bgR = static_cast<uint8_t>(std::lround(255.0f + (pal.accentR - 255.0f) * blend));
+            const uint8_t bgG = static_cast<uint8_t>(std::lround(255.0f + (pal.accentG - 255.0f) * blend));
+            const uint8_t bgB = static_cast<uint8_t>(std::lround(255.0f + (pal.accentB - 255.0f) * blend));
+            const float badgeAlpha = idleAlpha + (1.0f - idleAlpha) * blend;
+            br->SetColor(Rgba(bgR, bgG, bgB, badgeAlpha));
             d2dCtx_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(iconCx, midY), iconRadius, iconRadius), br.Get());
             if (blend < 0.95f) {
-                br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, (1.0f - blend) * (hov ? 1.0f : 0.8f)));
+                br->SetColor(Rgba(255, 255, 255, (1.0f - blend) * (hov ? 0.24f : 0.14f)));
                 d2dCtx_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(iconCx, midY), iconRadius, iconRadius), br.Get(), 1.0f);
             }
 
@@ -1317,32 +1685,38 @@ void AppWindow::Render() {
     const D2D1_RECT_F clipR = D2D1::RectF(1.0f, workTop, W - 2.0f, workBot);
     d2dCtx_->PushAxisAlignedClip(clipR, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-    float y = workTop + 26.0f - scrollYDip_ + contentSlideY_;
+    float y = workTop + 24.0f - scrollYDip_ + contentSlideY_;
 
     // Page header inside workspace: crisp title + muted description
     const wchar_t* pageTitle = L"Overview";
-    const wchar_t* pageDesc = L"Check shell status, apply a preset, or toggle core features.";
+    const wchar_t* pageDesc = L"Check shell status, apply a preset, or toggle core features";
     if (activeTab_ == 1) {
         pageTitle = L"Start Menu";
-        pageDesc = L"Control how the custom Start menu looks, opens, pins apps, and searches.";
+        pageDesc = L"Control how the custom Start menu looks, opens, pins apps, and searches";
     } else if (activeTab_ == 2) {
         pageTitle = L"Taskbar";
-        pageDesc = L"Enable custom taskbar styling and presets, or adjust height and icon size.";
+        pageDesc = L"Enable custom taskbar styling and presets, or adjust height and icon size";
     } else if (activeTab_ == 3) {
-        pageTitle = L"Context Menus";
-        pageDesc = L"Customize classic right-click menus with frosted blur and spacing controls.";
+        pageTitle = L"Widgets";
+        pageDesc = L"Display floating app shortcuts, clock, and system monitor widgets on your desktop";
     } else if (activeTab_ == 4) {
+        pageTitle = L"Context Menus";
+        pageDesc = L"Customize classic right-click menus with frosted blur and spacing controls";
+    } else if (activeTab_ == 5) {
+        pageTitle = L"Window Corners";
+        pageDesc = L"Override Windows 11 window corner radius system-wide via dwm.exe (uDWM.dll)";
+    } else if (activeTab_ == 6) {
         pageTitle = L"System";
-        pageDesc = L"Manage the background service, Explorer hook, backups, and installation.";
+        pageDesc = L"Manage window appearance, background service, Explorer hook, and backups";
     }
 
     br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 1.0f));
     d2dCtx_->DrawTextW(pageTitle, static_cast<UINT32>(wcslen(pageTitle)), fmtPageTitle_.Get(),
-                       D2D1::RectF(contentX, y, contentX + contentW, y + 30.0f), br.Get());
+                       D2D1::RectF(contentX, y, contentX + contentW, y + 32.0f), br.Get());
     br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
     d2dCtx_->DrawTextW(pageDesc, static_cast<UINT32>(wcslen(pageDesc)), fmtSubtitle_.Get(),
                        D2D1::RectF(contentX, y + 32.0f, contentX + contentW, y + 52.0f), br.Get());
-    y += 68.0f;
+    y += 64.0f;
 
     // --- Architectural Settings Table Primitives ---
     bool inGroup = false;
@@ -1351,8 +1725,8 @@ void AppWindow::Render() {
     auto drawHeading = [&](const wchar_t* title) {
         br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.96f));
         d2dCtx_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), fmtSection_.Get(),
-                           D2D1::RectF(contentX, y, contentX + contentW, y + 22.0f), br.Get());
-        y += 30.0f;
+                           D2D1::RectF(contentX, y, contentX + contentW, y + 20.0f), br.Get());
+        y += 28.0f;
     };
 
     // Draw a bordered solid obsidian card (#101114, 24px corners) behind upcoming rows
@@ -1360,9 +1734,9 @@ void AppWindow::Render() {
         const float r = std::min(kCardRadiusDip, groupH * 0.5f);
         const D2D1_ROUNDED_RECT gr = D2D1::RoundedRect(
             D2D1::RectF(contentX, y, contentX + contentW, y + groupH), r, r);
-        br->SetColor(Rgba(pal.surfR, pal.surfG, pal.surfB, 1.0f));
+        br->SetColor(Rgba(255, 255, 255, 0.06f));
         d2dCtx_->FillRoundedRectangle(gr, br.Get());
-        br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+        br->SetColor(Rgba(255, 255, 255, 0.12f));
         d2dCtx_->DrawRoundedRectangle(gr, br.Get(), 1.0f);
         inGroup = true;
         groupRowIdx = 0;
@@ -1370,12 +1744,12 @@ void AppWindow::Render() {
 
     auto endGroup = [&]() {
         inGroup = false;
-        y += 22.0f;
+        y += 24.0f;
     };
 
     auto drawRowDividerIfNeeded = [&]() {
         if (inGroup && groupRowIdx > 0) {
-            br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 0.72f));
+            br->SetColor(Rgba(255, 255, 255, 0.08f));
             d2dCtx_->DrawLine(D2D1::Point2F(contentX + 20.0f, y), D2D1::Point2F(contentX + contentW - 20.0f, y), br.Get(), 1.0f);
         }
         ++groupRowIdx;
@@ -1420,13 +1794,13 @@ void AppWindow::Render() {
         d2dCtx_->DrawTextW(stateStr, static_cast<UINT32>(wcslen(stateStr)), fmtValue_.Get(),
                            D2D1::RectF(swL - 44.0f, y, swL - 10.0f, y + rowH), br.Get());
 
-        const uint8_t trR = static_cast<uint8_t>(std::lround(23.0f + (pal.accentR - 23.0f) * anim));
-        const uint8_t trG = static_cast<uint8_t>(std::lround(24.0f + (pal.accentG - 24.0f) * anim));
-        const uint8_t trB = static_cast<uint8_t>(std::lround(28.0f + (pal.accentB - 28.0f) * anim));
-        br->SetColor(Rgba(trR, trG, trB, 1.0f));
+        const uint8_t trR = static_cast<uint8_t>(std::lround(255.0f + (pal.accentR - 255.0f) * anim));
+        const uint8_t trG = static_cast<uint8_t>(std::lround(255.0f + (pal.accentG - 255.0f) * anim));
+        const uint8_t trB = static_cast<uint8_t>(std::lround(255.0f + (pal.accentB - 255.0f) * anim));
+        br->SetColor(Rgba(trR, trG, trB, 0.08f + 0.92f * anim));
         d2dCtx_->FillRoundedRectangle(trackRR, br.Get());
         if (anim < 0.95f) {
-            br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, (1.0f - anim)));
+            br->SetColor(Rgba(255, 255, 255, (1.0f - anim) * 0.16f));
             d2dCtx_->DrawRoundedRectangle(trackRR, br.Get(), 1.2f);
         }
 
@@ -1458,9 +1832,9 @@ void AppWindow::Render() {
 
         const float segRad = std::min(kCardRadiusDip, (segB - segT) * 0.5f);
         const D2D1_ROUNDED_RECT railRR = D2D1::RoundedRect(D2D1::RectF(segL, segT, segR, segB), segRad, segRad);
-        br->SetColor(Rgba(pal.railR, pal.railG, pal.railB, 1.0f));
+        br->SetColor(Rgba(255, 255, 255, 0.055f));
         d2dCtx_->FillRoundedRectangle(railRR, br.Get());
-        br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+        br->SetColor(Rgba(255, 255, 255, 0.11f));
         d2dCtx_->DrawRoundedRectangle(railRR, br.Get(), 1.0f);
 
         const float itemW = (segW - 4.0f) / static_cast<float>(count);
@@ -1471,13 +1845,15 @@ void AppWindow::Render() {
             const bool sel = (i == selectedIdx);
             const bool hov = (hoveredId_ == id && hoveredSubIdx_ == i);
             if (sel) {
-                br->SetColor(Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f));
+                br->SetColor(Rgba(255, 255, 255, 0.14f));
                 d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(ir, itemRad, itemRad), br.Get());
+                br->SetColor(Rgba(255, 255, 255, 0.18f));
+                d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(ir, itemRad, itemRad), br.Get(), 1.0f);
                 br->SetColor(Rgba(pal.accentR, pal.accentG, pal.accentB, 0.95f));
                 d2dCtx_->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(ir.left + 12.0f, ir.bottom - 2.0f, ir.right - 12.0f, ir.bottom), 1.0f, 1.0f), br.Get());
             } else if (hov) {
-                br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.045f));
+                br->SetColor(Rgba(255, 255, 255, 0.08f));
                 d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(ir, itemRad, itemRad), br.Get());
             }
             br->SetColor(sel ? Rgba(pal.textR, pal.textG, pal.textB, 1.0f)
@@ -1596,10 +1972,9 @@ void AppWindow::Render() {
             d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(r, btnRad, btnRad), br.Get());
             br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
         } else {
-            br->SetColor(hov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                             : Rgba(pal.railR, pal.railG, pal.railB, 1.0f));
+            br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
             d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(r, btnRad, btnRad), br.Get());
-            br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+            br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
             d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(r, btnRad, btnRad), br.Get(), 1.0f);
             br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.96f));
         }
@@ -1624,10 +1999,9 @@ void AppWindow::Render() {
         const float bw = 196.0f;
         const D2D1_RECT_F r = D2D1::RectF(contentX, y, contentX + bw, y + 34.0f);
         const bool hov = (hoveredId_ == id);
-        br->SetColor(hov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                         : Rgba(pal.surfR, pal.surfG, pal.surfB, 1.0f));
+        br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
         d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(r, 17.0f, 17.0f), br.Get());
-        br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+        br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
         d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(r, 17.0f, 17.0f), br.Get(), 1.0f);
         br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.92f));
         d2dCtx_->DrawTextW(label, static_cast<UINT32>(wcslen(label)), fmtChip_.Get(), r, br.Get());
@@ -1641,11 +2015,11 @@ void AppWindow::Render() {
         // --- TAB 0: OVERVIEW ---
         // Single architectural 4-column feature summary strip (Explorer hook & service live in System)
         {
-            const float stripH = 66.0f;
+            const float stripH = 64.0f;
             const D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(D2D1::RectF(contentX, y, contentX + contentW, y + stripH), kCardRadiusDip, kCardRadiusDip);
-            br->SetColor(Rgba(pal.surfR, pal.surfG, pal.surfB, 1.0f));
+            br->SetColor(Rgba(255, 255, 255, 0.06f));
             d2dCtx_->FillRoundedRectangle(sr, br.Get());
-            br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+            br->SetColor(Rgba(255, 255, 255, 0.12f));
             d2dCtx_->DrawRoundedRectangle(sr, br.Get(), 1.0f);
 
             wchar_t tbVal[64]{};
@@ -1668,7 +2042,7 @@ void AppWindow::Render() {
             for (int i = 0; i < 4; ++i) {
                 const float cx = contentX + i * colW;
                 if (i > 0) {
-                    br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 0.75f));
+                    br->SetColor(Rgba(255, 255, 255, 0.08f));
                     d2dCtx_->DrawLine(D2D1::Point2F(cx, y + 14.0f), D2D1::Point2F(cx, y + stripH - 14.0f), br.Get(), 1.0f);
                 }
                 br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
@@ -1708,19 +2082,18 @@ void AppWindow::Render() {
 
             const float gap = 12.0f;
             const float cardW = (contentW - gap) * 0.5f;
-            const float cardH = 54.0f;
+            const float cardH = 52.0f;
             for (int i = 0; i < 2; ++i) {
                 const float cx = contentX + i * (cardW + gap);
                 const float cy = y;
                 const D2D1_RECT_F r = D2D1::RectF(cx, cy, cx + cardW, cy + cardH);
                 const bool hov = (hoveredId_ == presets[i].id);
 
-                br->SetColor(hov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                                 : Rgba(pal.surfR, pal.surfG, pal.surfB, 1.0f));
+                br->SetColor(Rgba(255, 255, 255, hov ? 0.12f : 0.06f));
                 d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(r, kCardRadiusDip, kCardRadiusDip), br.Get());
                 br->SetColor((presets[i].active || hov)
                                  ? Rgba(pal.accentR, pal.accentG, pal.accentB, presets[i].active ? 0.95f : 0.45f)
-                                 : Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                                 : Rgba(255, 255, 255, 0.12f));
                 d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(r, kCardRadiusDip, kCardRadiusDip), br.Get(), presets[i].active ? 1.4f : 1.0f);
 
                 const float midY = r.top + cardH * 0.5f;
@@ -1736,15 +2109,17 @@ void AppWindow::Render() {
 
                 controls_.push_back({presets[i].id, ControlKind::PresetCard, i, r, {}, true});
             }
-            y += cardH + 26.0f;
+            y += cardH + 24.0f;
         }
 
         drawHeading(L"Quick settings");
-        beginGroup(58.0f * 4.0f);
+        beginGroup(58.0f * 5.0f);
         drawSwitchRow(L"Custom start menu", L"Replace the Windows Start menu with ModernStart search and pinned apps",
                       ControlId::SmEnabled, menuCfg_.enabled);
         drawSwitchRow(L"Custom taskbar", L"Enable custom taskbar styling, layout, and maximize behavior",
                       ControlId::TbEnabled, tbCfg_.enabled);
+        drawSwitchRow(L"Desktop widgets", L"Show floating app icons directly on your desktop wallpaper",
+                      ControlId::WdgEnabled, widgetCfg_.enabled);
         drawSwitchRow(L"Glass context menus", L"Style classic right-click menus with Acrylic blur and rounded corners",
                       ControlId::CtxEnabled, ctxCfg_.enabled);
         drawSwitchRow(L"Taskbar scroll volume", L"Adjust system volume by scrolling the mouse wheel over the taskbar",
@@ -1761,9 +2136,11 @@ void AppWindow::Render() {
         if (menuCfg_.enabled) {
             const bool showOpacity = (menuCfg_.backdrop != BackdropStyle::Solid);
             drawHeading(L"Appearance");
-            beginGroup(showOpacity ? 48.0f * 4.0f : 48.0f * 3.0f);
+            beginGroup((showOpacity ? 48.0f * 4.0f : 48.0f * 3.0f) + 58.0f);
             drawSegmentedRow(L"Backdrop", ControlId::SmBackdrop, kBackdropNames, 4, BackdropIndex(menuCfg_.backdrop));
             drawThemeRow(L"Color theme", ControlId::SmTheme, menuCfg_.theme);
+            drawSwitchRow(L"Auto light/dark theme", L"Switch Light and Dark theme automatically with Windows",
+                          ControlId::SmAutoTheme, menuCfg_.autoTheme);
             drawSegmentedRow(L"Border", ControlId::SmBorder, kBorderNames, 4, static_cast<int>(menuCfg_.border));
             if (showOpacity) {
                 swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(menuCfg_.tintOpacity * 100.0f)));
@@ -1825,10 +2202,9 @@ void AppWindow::Render() {
                 if (pinnedTotal > 0) {
                     const D2D1_RECT_F clrR = D2D1::RectF(contentX + contentW - clearBtnW, y - 2.0f, contentX + contentW, y + 24.0f);
                     const bool hov = (hoveredId_ == ControlId::SmAppClearPins);
-                    br->SetColor(hov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                                     : Rgba(pal.surfR, pal.surfG, pal.surfB, 1.0f));
+                    br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
                     d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(clrR, 13.0f, 13.0f), br.Get());
-                    br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                    br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
                     d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(clrR, 13.0f, 13.0f), br.Get(), 1.0f);
                     br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.92f));
                     d2dCtx_->DrawTextW(L"Clear pins", 10, fmtChip_.Get(), clrR, br.Get());
@@ -1841,14 +2217,14 @@ void AppWindow::Render() {
             {
                 const D2D1_RECT_F filterR = D2D1::RectF(contentX, y, contentX + contentW, y + 38.0f);
                 const D2D1_ROUNDED_RECT fRR = D2D1::RoundedRect(filterR, 19.0f, 19.0f);
-                br->SetColor(Rgba(pal.railR, pal.railG, pal.railB, 1.0f));
+                br->SetColor(Rgba(255, 255, 255, appFilterFocused_ ? 0.08f : 0.055f));
                 d2dCtx_->FillRoundedRectangle(fRR, br.Get());
                 br->SetColor(appFilterFocused_ ? Rgba(pal.accentR, pal.accentG, pal.accentB, 1.0f)
-                                               : Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                                               : Rgba(255, 255, 255, 0.12f));
                 d2dCtx_->DrawRoundedRectangle(fRR, br.Get(), appFilterFocused_ ? 1.4f : 1.0f);
 
                 const bool emptyQ = appFilterQuery_.empty();
-                std::wstring shown = emptyQ ? L"Type to filter installed apps..." : appFilterQuery_;
+                std::wstring shown = emptyQ ? L"Filter installed apps" : appFilterQuery_;
                 if (appFilterFocused_ && !emptyQ) {
                     shown += L"|";
                 } else if (appFilterFocused_ && emptyQ) {
@@ -1926,10 +2302,9 @@ void AppWindow::Render() {
                         br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
                         d2dCtx_->DrawTextW(L"Pinned", 6, fmtChip_.Get(), btnR, br.Get());
                     } else {
-                        br->SetColor(hov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                                         : Rgba(pal.railR, pal.railG, pal.railB, 1.0f));
+                        br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
                         d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(btnR, 13.0f, 13.0f), br.Get());
-                        br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                        br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
                         d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(btnR, 13.0f, 13.0f), br.Get(), 1.0f);
                         br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
                         d2dCtx_->DrawTextW(L"Pin", 3, fmtChip_.Get(), btnR, br.Get());
@@ -1949,10 +2324,9 @@ void AppWindow::Render() {
 
                         auto drawMoveBtn = [&](const D2D1_RECT_F& mr, ControlId mid, bool enabled, bool isUp) {
                             const bool mHov = enabled && (hoveredId_ == mid && hoveredSubIdx_ == appIdx);
-                            br->SetColor(mHov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                                              : Rgba(pal.railR, pal.railG, pal.railB, enabled ? 1.0f : 0.45f));
+                            br->SetColor(Rgba(255, 255, 255, mHov ? 0.14f : (enabled ? 0.07f : 0.03f)));
                             d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(mr, 13.0f, 13.0f), br.Get());
-                            br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, enabled ? 1.0f : 0.45f));
+                            br->SetColor(Rgba(255, 255, 255, enabled ? 0.12f : 0.06f));
                             d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(mr, 13.0f, 13.0f), br.Get(), 1.0f);
                             const float mx = (mr.left + mr.right) * 0.5f;
                             const float my = (mr.top + mr.bottom) * 0.5f;
@@ -1978,9 +2352,9 @@ void AppWindow::Render() {
                         if (app.hasCustomIcon) {
                             const D2D1_RECT_F rstR = D2D1::RectF(rightCursor - 24.0f, y + 8.0f, rightCursor, y + appRowH - 8.0f);
                             const bool rHov = (hoveredId_ == ControlId::SmAppClearIcon && hoveredSubIdx_ == appIdx);
-                            br->SetColor(rHov ? Rgba(185, 28, 28, 0.90f) : Rgba(pal.railR, pal.railG, pal.railB, 1.0f));
+                            br->SetColor(rHov ? Rgba(185, 28, 28, 0.90f) : Rgba(255, 255, 255, 0.07f));
                             d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(rstR, 12.0f, 12.0f), br.Get());
-                            br->SetColor(Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                            br->SetColor(Rgba(255, 255, 255, 0.12f));
                             d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(rstR, 12.0f, 12.0f), br.Get(), 1.0f);
                             const float rx = (rstR.left + rstR.right) * 0.5f;
                             const float ry = (rstR.top + rstR.bottom) * 0.5f;
@@ -1993,11 +2367,10 @@ void AppWindow::Render() {
 
                         const D2D1_RECT_F icoBtnR = D2D1::RectF(rightCursor - 54.0f, y + 8.0f, rightCursor, y + appRowH - 8.0f);
                         const bool iHov = (hoveredId_ == ControlId::SmAppSetIcon && hoveredSubIdx_ == appIdx);
-                        br->SetColor(iHov ? Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f)
-                                          : Rgba(pal.railR, pal.railG, pal.railB, 1.0f));
+                        br->SetColor(Rgba(255, 255, 255, iHov ? 0.14f : 0.07f));
                         d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(icoBtnR, 13.0f, 13.0f), br.Get());
                         br->SetColor(app.hasCustomIcon ? Rgba(pal.accentR, pal.accentG, pal.accentB, 0.90f)
-                                                       : Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                                                       : Rgba(255, 255, 255, iHov ? 0.22f : 0.12f));
                         d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(icoBtnR, 13.0f, 13.0f), br.Get(), 1.0f);
                         br->SetColor(app.hasCustomIcon ? Rgba(pal.textR, pal.textG, pal.textB, 0.98f)
                                                        : Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
@@ -2118,7 +2491,479 @@ void AppWindow::Render() {
 
         drawResetButton(L"Reset Taskbar defaults", ControlId::TbReset);
     } else if (activeTab_ == 3) {
-        // --- TAB 3: CONTEXT MENUS ---
+        // --- TAB 3: WIDGETS ---
+        beginGroup(widgetCfg_.enabled ? (widgetCfg_.snapToGrid ? (58.0f * 2.0f + 48.0f) : 58.0f * 2.0f) : 58.0f);
+        drawSwitchRow(L"Desktop widgets",
+                      L"Display floating ModernStart widgets pinned cleanly to your Windows desktop.",
+                      ControlId::WdgEnabled, widgetCfg_.enabled);
+        if (widgetCfg_.enabled) {
+            drawSwitchRow(L"Snap to grid",
+                          L"Align widgets and centerlines to an invisible desktop grid while dragging (hold Alt to bypass)",
+                          ControlId::WdgSnapGrid, widgetCfg_.snapToGrid);
+            if (widgetCfg_.snapToGrid) {
+                swprintf_s(buf, L"%d px", static_cast<int>(std::lround(widgetCfg_.gridSizeDip)));
+                drawSliderRow(L"Grid size", ControlId::WdgGridSize,
+                              NormFromVal(widgetCfg_.gridSizeDip, 8.0f, 64.0f), buf);
+            }
+        }
+        endGroup();
+
+        if (widgetCfg_.enabled) {
+            drawHeading(L"Apps bars");
+            // Bar selector pill row: Bar 1, Bar 2, ... + Add bar + Remove
+            {
+                const float barRowH = 38.0f;
+                float bx = contentX;
+                for (int i = 0; i < widgetCfg_.appBarCount; ++i) {
+                    wchar_t blbl[24]{};
+                    swprintf_s(blbl, L"Bar %d", i + 1);
+                    const float bw = 68.0f;
+                    const D2D1_RECT_F brR = D2D1::RectF(bx, y, bx + bw, y + 30.0f);
+                    const bool sel = (i == selectedBarIdx_);
+                    const bool hov = (hoveredId_ == ControlId::WdgBarSelect && hoveredSubIdx_ == i);
+                    br->SetColor(sel ? Rgba(pal.accentR, pal.accentG, pal.accentB, 0.95f)
+                                     : Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
+                    d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(brR, 15.0f, 15.0f), br.Get());
+                    if (!sel) {
+                        br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
+                        d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(brR, 15.0f, 15.0f), br.Get(), 1.0f);
+                    }
+                    br->SetColor(sel ? Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f)
+                                     : Rgba(pal.textR, pal.textG, pal.textB, 0.92f));
+                    d2dCtx_->DrawTextW(blbl, static_cast<UINT32>(wcslen(blbl)), fmtChip_.Get(), brR, br.Get());
+                    controls_.push_back({ControlId::WdgBarSelect, ControlKind::Button, i, brR, {}, true});
+                    bx += bw + 8.0f;
+                }
+
+                if (widgetCfg_.appBarCount < 8) {
+                    const float addW = 86.0f;
+                    const D2D1_RECT_F addR = D2D1::RectF(bx, y, bx + addW, y + 30.0f);
+                    const bool hov = (hoveredId_ == ControlId::WdgBarAdd);
+                    br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
+                    d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(addR, 15.0f, 15.0f), br.Get());
+                    br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
+                    d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(addR, 15.0f, 15.0f), br.Get(), 1.0f);
+                    br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.95f));
+                    d2dCtx_->DrawTextW(L"+ Add bar", 9, fmtChip_.Get(), addR, br.Get());
+                    controls_.push_back({ControlId::WdgBarAdd, ControlKind::Button, 0, addR, {}, true});
+                }
+
+                if (widgetCfg_.appBarCount > 1 && selectedBarIdx_ > 0) {
+                    const float remW = 92.0f;
+                    const D2D1_RECT_F remR = D2D1::RectF(contentX + contentW - remW, y, contentX + contentW, y + 30.0f);
+                    const bool hov = (hoveredId_ == ControlId::WdgBarRemove);
+                    br->SetColor(hov ? Rgba(185, 28, 28, 0.92f) : Rgba(255, 255, 255, 0.07f));
+                    d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(remR, 15.0f, 15.0f), br.Get());
+                    br->SetColor(hov ? Rgba(220, 38, 38, 1.0f) : Rgba(pal.borderR, pal.borderG, pal.borderB, 1.0f));
+                    d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(remR, 15.0f, 15.0f), br.Get(), 1.0f);
+                    br->SetColor(hov ? Rgba(255, 255, 255, 1.0f) : Rgba(248, 113, 113, 1.0f));
+                    d2dCtx_->DrawTextW(L"Remove bar", 10, fmtChip_.Get(), remR, br.Get());
+                    controls_.push_back({ControlId::WdgBarRemove, ControlKind::Button, 0, remR, {}, true});
+                }
+                y += barRowH;
+            }
+
+            wchar_t barToggleTitle[48]{};
+            swprintf_s(barToggleTitle, L"Show App Bar %d", selectedBarIdx_ + 1);
+            beginGroup(58.0f);
+            drawSwitchRow(barToggleTitle, L"Display this bar's selected app icons on your desktop wallpaper",
+                          ControlId::WdgAppsEnabled, barCfg_.enabled);
+            endGroup();
+
+            if (barCfg_.enabled) {
+                // Layout group
+                const bool showGridCols = (barCfg_.layout == WidgetLayout::Grid && !barCfg_.separateMode);
+                const bool showSpacing = !barCfg_.separateMode;
+                const float layoutH = 48.0f + (showGridCols ? 48.0f : 0.0f) + 58.0f + 48.0f +
+                                      (showSpacing ? 48.0f : 0.0f) + 58.0f + 58.0f;
+                drawHeading(L"Layout");
+                beginGroup(layoutH);
+                drawSegmentedRow(L"Orientation", ControlId::WdgLayout, kWidgetLayoutNames, 3,
+                                 std::clamp(static_cast<int>(barCfg_.layout), 0, 2));
+                if (showGridCols) {
+                    swprintf_s(buf, L"%d cols", barCfg_.gridColumns);
+                    drawSliderRow(L"Grid columns", ControlId::WdgGridCols,
+                                  NormFromVal(static_cast<float>(barCfg_.gridColumns), 2.0f, 6.0f), buf);
+                }
+                drawSwitchRow(L"Detach icons",
+                              L"Separate each app icon so you can drag it independently on your desktop",
+                              ControlId::WdgSeparate, barCfg_.separateMode);
+                swprintf_s(buf, L"%d px", static_cast<int>(std::lround(barCfg_.iconSizeDip)));
+                drawSliderRow(L"Icon size", ControlId::WdgIconSize,
+                              NormFromVal(barCfg_.iconSizeDip, 32.0f, 96.0f), buf);
+                if (showSpacing) {
+                    swprintf_s(buf, L"%d px", static_cast<int>(std::lround(barCfg_.iconSpacingDip)));
+                    drawSliderRow(L"Icon spacing", ControlId::WdgIconSpacing,
+                                  NormFromVal(barCfg_.iconSpacingDip, 8.0f, 72.0f), buf);
+                }
+                drawSwitchRow(L"Lock position",
+                              L"When unlocked, drag the widget anywhere on your desktop to move it",
+                              ControlId::WdgLockPos, barCfg_.lockPosition);
+                if (barCfg_.separateMode) {
+                    drawActionRow(L"Reset icon positions",
+                                  L"Snap all detached icons back to the default layout on your primary screen",
+                                  L"Reset positions", ControlId::WdgCenterPos);
+                } else {
+                    drawActionRow(L"Center on desktop",
+                                  L"Reset this app bar back to upper-center of your primary screen",
+                                  L"Center widget", ControlId::WdgCenterPos);
+                }
+                endGroup();
+
+                // Appearance group
+                const bool showBgOpts = (barCfg_.backdropStyle != WidgetBackdropStyle::None);
+                const bool showDivOpt = (!barCfg_.separateMode &&
+                                         barCfg_.backdropStyle == WidgetBackdropStyle::Pill &&
+                                         barCfg_.layout != WidgetLayout::Grid);
+                const float appearH = 48.0f + (showBgOpts ? 48.0f * 2.0f : 0.0f) +
+                                      (showDivOpt ? 48.0f : 0.0f) + 48.0f * 3.0f +
+                                      (barCfg_.showLabels ? 48.0f : 0.0f);
+                drawHeading(L"Appearance");
+                beginGroup(appearH);
+                drawSegmentedRow(L"Backdrop", ControlId::WdgBackdropStyle, kWidgetBackdropNames, 3,
+                                 std::clamp(static_cast<int>(barCfg_.backdropStyle), 0, 2));
+                if (showBgOpts) {
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(barCfg_.backdropOpacity * 100.0f)));
+                    drawSliderRow(L"Backdrop opacity", ControlId::WdgBackdropOpacity,
+                                  NormFromVal(barCfg_.backdropOpacity, 0.15f, 0.90f), buf);
+                    swprintf_s(buf, L"%d px", static_cast<int>(std::lround(barCfg_.cornerRadiusDip)));
+                    drawSliderRow(L"Corner radius", ControlId::WdgCornerRadius,
+                                  NormFromVal(barCfg_.cornerRadiusDip, 0.0f, 32.0f), buf);
+                }
+                if (showDivOpt) {
+                    drawSwitchRow(L"Subtle dividers", nullptr, ControlId::WdgShowDividers, barCfg_.showDividers);
+                }
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(barCfg_.iconOpacity * 100.0f)));
+                drawSliderRow(L"Icon opacity", ControlId::WdgIconOpacity,
+                              NormFromVal(barCfg_.iconOpacity, 0.30f, 1.00f), buf);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround((barCfg_.hoverScale - 1.0f) * 100.0f)));
+                drawSliderRow(L"Hover zoom", ControlId::WdgHoverScale,
+                              NormFromVal(barCfg_.hoverScale, 1.00f, 1.30f), buf);
+                drawSwitchRow(L"Show app labels", nullptr, ControlId::WdgShowLabels, barCfg_.showLabels);
+                if (barCfg_.showLabels) {
+                    swprintf_s(buf, L"%d px", static_cast<int>(std::lround(barCfg_.labelSizeDip)));
+                    drawSliderRow(L"Label size", ControlId::WdgLabelSize,
+                                  NormFromVal(barCfg_.labelSizeDip, 10.0f, 16.0f), buf);
+                }
+                endGroup();
+
+                // Shadow group
+                const bool showShadowOpts = (barCfg_.shadowStyle != WidgetShadowStyle::None);
+                const float shadowH = showShadowOpts ? (48.0f * 5.0f) : 48.0f;
+                drawHeading(L"Shadow");
+                beginGroup(shadowH);
+                drawSegmentedRow(L"Shadow style", ControlId::WdgShadowStyle, kWidgetShadowNames, 4,
+                                 std::clamp(static_cast<int>(barCfg_.shadowStyle), 0, 3));
+                if (showShadowOpts) {
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(barCfg_.shadowOpacity * 100.0f)));
+                    drawSliderRow(L"Shadow opacity", ControlId::WdgShadowOpacity,
+                                  NormFromVal(barCfg_.shadowOpacity, 0.00f, 0.85f), buf);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(barCfg_.shadowSoftness * 100.0f)));
+                    drawSliderRow(L"Shadow softness", ControlId::WdgShadowSoftness,
+                                  NormFromVal(barCfg_.shadowSoftness, 0.00f, 1.00f), buf);
+                    swprintf_s(buf, L"%d px", static_cast<int>(std::lround(barCfg_.shadowOffsetY)));
+                    drawSliderRow(L"Shadow offset", ControlId::WdgShadowOffsetY,
+                                  NormFromVal(barCfg_.shadowOffsetY, 0.0f, 24.0f), buf);
+                    swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(barCfg_.shadowWidth * 100.0f)));
+                    drawSliderRow(L"Shadow width", ControlId::WdgShadowWidth,
+                                  NormFromVal(barCfg_.shadowWidth, 0.40f, 1.40f), buf);
+                }
+                endGroup();
+
+                LoadInstalledApps();
+
+                // Build ordered indices: selected widget apps first (sorted by widgetOrder), then remaining apps alphabetically
+                std::vector<int> orderedAll;
+                orderedAll.reserve(installedApps_.size());
+                int selectedTotal = 0;
+                for (int i = 0; i < static_cast<int>(installedApps_.size()); ++i) {
+                    if (installedApps_[static_cast<size_t>(i)].widgetPinned) ++selectedTotal;
+                    orderedAll.push_back(i);
+                }
+                std::stable_sort(orderedAll.begin(), orderedAll.end(), [&](int a, int b) {
+                    const auto& ia = installedApps_[static_cast<size_t>(a)];
+                    const auto& ib = installedApps_[static_cast<size_t>(b)];
+                    if (ia.widgetPinned != ib.widgetPinned) return ia.widgetPinned > ib.widgetPinned;
+                    if (ia.widgetPinned && ib.widgetPinned && ia.widgetOrder != ib.widgetOrder) return ia.widgetOrder < ib.widgetOrder;
+                    return ia.titleLower < ib.titleLower;
+                });
+
+                // Header row with selected count + Clear all button
+                {
+                    wchar_t pickerTitle[64]{};
+                    swprintf_s(pickerTitle, L"App Bar %d apps", selectedBarIdx_ + 1);
+                    br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.96f));
+                    d2dCtx_->DrawTextW(pickerTitle, static_cast<UINT32>(wcslen(pickerTitle)), fmtSection_.Get(),
+                                       D2D1::RectF(contentX, y, contentX + 220.0f, y + 22.0f), br.Get());
+
+                    wchar_t countStr[64]{};
+                    if (selectedTotal > 0) {
+                        swprintf_s(countStr, L"%d selected", selectedTotal);
+                    } else if (selectedBarIdx_ == 0) {
+                        swprintf_s(countStr, L"Using default pinned apps");
+                    } else {
+                        swprintf_s(countStr, L"Select apps below");
+                    }
+                    const float clearBtnW = (selectedTotal > 0) ? 84.0f : 0.0f;
+                    br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
+                    d2dCtx_->DrawTextW(countStr, static_cast<UINT32>(wcslen(countStr)), fmtValue_.Get(),
+                                       D2D1::RectF(contentX + 220.0f, y, contentX + contentW - clearBtnW - (selectedTotal > 0 ? 10.0f : 0.0f), y + 22.0f), br.Get());
+
+                    if (selectedTotal > 0) {
+                        const D2D1_RECT_F clrR = D2D1::RectF(contentX + contentW - clearBtnW, y - 2.0f, contentX + contentW, y + 24.0f);
+                        const bool hov = (hoveredId_ == ControlId::WdgAppClear);
+                        br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
+                        d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(clrR, 13.0f, 13.0f), br.Get());
+                        br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
+                        d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(clrR, 13.0f, 13.0f), br.Get(), 1.0f);
+                        br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, 0.92f));
+                        d2dCtx_->DrawTextW(L"Clear all", 9, fmtChip_.Get(), clrR, br.Get());
+                        controls_.push_back({ControlId::WdgAppClear, ControlKind::Button, 0, clrR, {}, true});
+                    }
+                    y += 30.0f;
+                }
+
+                // Search/filter input
+                {
+                    const D2D1_RECT_F filterR = D2D1::RectF(contentX, y, contentX + contentW, y + 38.0f);
+                    const D2D1_ROUNDED_RECT fRR = D2D1::RoundedRect(filterR, 19.0f, 19.0f);
+                    br->SetColor(Rgba(255, 255, 255, appFilterFocused_ ? 0.08f : 0.055f));
+                    d2dCtx_->FillRoundedRectangle(fRR, br.Get());
+                    br->SetColor(appFilterFocused_ ? Rgba(pal.accentR, pal.accentG, pal.accentB, 1.0f)
+                                                   : Rgba(255, 255, 255, 0.12f));
+                    d2dCtx_->DrawRoundedRectangle(fRR, br.Get(), appFilterFocused_ ? 1.4f : 1.0f);
+
+                    const bool emptyQ = appFilterQuery_.empty();
+                    std::wstring shown = emptyQ ? L"Filter installed apps" : appFilterQuery_;
+                    if (appFilterFocused_ && !emptyQ) shown += L"|";
+                    else if (appFilterFocused_ && emptyQ) shown = L"|";
+
+                    br->SetColor((emptyQ && !appFilterFocused_) ? Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 0.85f)
+                                                                : Rgba(pal.textR, pal.textG, pal.textB, 0.98f));
+                    d2dCtx_->DrawTextW(shown.c_str(), static_cast<UINT32>(shown.size()), fmtLabel_.Get(),
+                                       D2D1::RectF(filterR.left + 16.0f, filterR.top, filterR.right - 38.0f, filterR.bottom), br.Get());
+                    controls_.push_back({ControlId::WdgAppFilter, ControlKind::Button, 0, filterR, {}, true});
+
+                    if (!emptyQ) {
+                        const D2D1_RECT_F clrBtnR = D2D1::RectF(filterR.right - 34.0f, filterR.top + 5.0f, filterR.right - 6.0f, filterR.bottom - 5.0f);
+                        const bool hov = (hoveredId_ == ControlId::WdgAppFilterClear);
+                        if (hov) {
+                            br->SetColor(Rgba(pal.raisedR, pal.raisedG, pal.raisedB, 1.0f));
+                            d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(clrBtnR, 14.0f, 14.0f), br.Get());
+                        }
+                        const float cx = (clrBtnR.left + clrBtnR.right) * 0.5f;
+                        const float cy = (clrBtnR.top + clrBtnR.bottom) * 0.5f;
+                        br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
+                        d2dCtx_->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 4.0f), D2D1::Point2F(cx + 4.0f, cy + 4.0f), br.Get(), 1.3f);
+                        d2dCtx_->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), br.Get(), 1.3f);
+                        controls_.push_back({ControlId::WdgAppFilterClear, ControlKind::Button, 0, clrBtnR, {}, true});
+                    }
+                    y += 46.0f;
+                }
+
+                std::wstring qLower = appFilterQuery_;
+                for (wchar_t& c : qLower) c = static_cast<wchar_t>(std::towlower(c));
+                std::vector<int> matched;
+                matched.reserve(orderedAll.size());
+                for (int idx : orderedAll) {
+                    if (qLower.empty() || installedApps_[static_cast<size_t>(idx)].titleLower.find(qLower) != std::wstring::npos) {
+                        matched.push_back(idx);
+                    }
+                }
+
+                const size_t totalMatched = matched.size();
+                const size_t maxDisplay = (showAllApps_ || !qLower.empty())
+                                              ? std::min<size_t>(totalMatched, 60)
+                                              : std::min<size_t>(totalMatched, 10);
+                const bool hasExpandRow = qLower.empty() && totalMatched > 10;
+
+                if (maxDisplay == 0) {
+                    beginGroup(48.0f);
+                    br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
+                    d2dCtx_->DrawTextW(L"No matching apps found.", 23, fmtLabel_.Get(),
+                                       D2D1::RectF(contentX + 16.0f, y, contentX + contentW - 16.0f, y + 48.0f), br.Get());
+                    y += 48.0f;
+                    endGroup();
+                } else {
+                    const float appRowH = 42.0f;
+                    beginGroup(appRowH * static_cast<float>(maxDisplay) + (hasExpandRow ? 40.0f : 0.0f));
+                    int selectedSeenIdx = 0;
+                    for (size_t k = 0; k < maxDisplay; ++k) {
+                        const int appIdx = matched[k];
+                        const auto& app = installedApps_[static_cast<size_t>(appIdx)];
+                        drawRowDividerIfNeeded();
+                        const D2D1_RECT_F rowR = D2D1::RectF(contentX + 4.0f, y + 2.0f, contentX + contentW - 4.0f, y + appRowH - 2.0f);
+                        const bool hov = (hoveredId_ == ControlId::WdgAppToggle && hoveredSubIdx_ == appIdx);
+                        if (hov) {
+                            br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.035f));
+                            d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(rowR, 19.0f, 19.0f), br.Get());
+                        }
+
+                        br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, app.widgetPinned ? 1.0f : 0.90f));
+                        d2dCtx_->DrawTextW(app.title.c_str(), static_cast<UINT32>(app.title.size()), fmtLabel_.Get(),
+                                           D2D1::RectF(contentX + 16.0f, y, contentX + contentW - 260.0f, y + appRowH), br.Get());
+
+                        const D2D1_RECT_F btnR = D2D1::RectF(contentX + contentW - 92.0f, y + 8.0f, contentX + contentW - 16.0f, y + appRowH - 8.0f);
+                        if (app.widgetPinned) {
+                            br->SetColor(Rgba(pal.accentR, pal.accentG, pal.accentB, hov ? 1.0f : 0.92f));
+                            d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(btnR, 13.0f, 13.0f), br.Get());
+                            br->SetColor(Rgba(pal.canvasR, pal.canvasG, pal.canvasB, 1.0f));
+                            d2dCtx_->DrawTextW(L"Shown", 5, fmtChip_.Get(), btnR, br.Get());
+                        } else {
+                            br->SetColor(Rgba(255, 255, 255, hov ? 0.14f : 0.07f));
+                            d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(btnR, 13.0f, 13.0f), br.Get());
+                            br->SetColor(Rgba(255, 255, 255, hov ? 0.22f : 0.12f));
+                            d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(btnR, 13.0f, 13.0f), br.Get(), 1.0f);
+                            br->SetColor(Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
+                            d2dCtx_->DrawTextW(L"Add", 3, fmtChip_.Get(), btnR, br.Get());
+                        }
+                        controls_.push_back({ControlId::WdgAppToggle, ControlKind::Button, appIdx, rowR, {}, true});
+
+                        float rightCursor = btnR.left - 8.0f;
+                        if (app.widgetPinned && selectedTotal > 1) {
+                            const bool canUp = (selectedSeenIdx > 0);
+                            const bool canDown = (selectedSeenIdx + 1 < selectedTotal);
+                            ++selectedSeenIdx;
+                            const D2D1_RECT_F downR = D2D1::RectF(rightCursor - 26.0f, y + 8.0f, rightCursor, y + appRowH - 8.0f);
+                            const D2D1_RECT_F upR = D2D1::RectF(downR.left - 30.0f, y + 8.0f, downR.left - 4.0f, y + appRowH - 8.0f);
+                            rightCursor = upR.left - 6.0f;
+
+                            auto drawMoveBtn = [&](const D2D1_RECT_F& mr, ControlId mid, bool enabled, bool isUp) {
+                                const bool mHov = enabled && (hoveredId_ == mid && hoveredSubIdx_ == appIdx);
+                                br->SetColor(Rgba(255, 255, 255, mHov ? 0.14f : (enabled ? 0.07f : 0.03f)));
+                                d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(mr, 13.0f, 13.0f), br.Get());
+                                br->SetColor(Rgba(255, 255, 255, enabled ? 0.12f : 0.06f));
+                                d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(mr, 13.0f, 13.0f), br.Get(), 1.0f);
+                                const float mx = (mr.left + mr.right) * 0.5f;
+                                const float my = (mr.top + mr.bottom) * 0.5f;
+                                br->SetColor(Rgba(pal.textR, pal.textG, pal.textB, enabled ? 0.92f : 0.30f));
+                                if (isUp) {
+                                    d2dCtx_->DrawLine(D2D1::Point2F(mx - 4.0f, my + 2.0f), D2D1::Point2F(mx, my - 2.5f), br.Get(), 1.4f);
+                                    d2dCtx_->DrawLine(D2D1::Point2F(mx, my - 2.5f), D2D1::Point2F(mx + 4.0f, my + 2.0f), br.Get(), 1.4f);
+                                } else {
+                                    d2dCtx_->DrawLine(D2D1::Point2F(mx - 4.0f, my - 2.0f), D2D1::Point2F(mx, my + 2.5f), br.Get(), 1.4f);
+                                    d2dCtx_->DrawLine(D2D1::Point2F(mx, my + 2.5f), D2D1::Point2F(mx + 4.0f, my - 2.0f), br.Get(), 1.4f);
+                                }
+                                if (enabled) {
+                                    controls_.push_back({mid, ControlKind::Button, appIdx, mr, {}, true});
+                                }
+                            };
+                            drawMoveBtn(upR, ControlId::WdgAppMoveUp, canUp, true);
+                            drawMoveBtn(downR, ControlId::WdgAppMoveDown, canDown, false);
+                        }
+
+                        // Reuse custom icon override button right here too
+                        {
+                            if (app.hasCustomIcon) {
+                                const D2D1_RECT_F rstR = D2D1::RectF(rightCursor - 24.0f, y + 8.0f, rightCursor, y + appRowH - 8.0f);
+                                const bool rHov = (hoveredId_ == ControlId::SmAppClearIcon && hoveredSubIdx_ == appIdx);
+                                br->SetColor(rHov ? Rgba(185, 28, 28, 0.90f) : Rgba(255, 255, 255, 0.07f));
+                                d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(rstR, 12.0f, 12.0f), br.Get());
+                                br->SetColor(Rgba(255, 255, 255, 0.12f));
+                                d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(rstR, 12.0f, 12.0f), br.Get(), 1.0f);
+                                const float rx = (rstR.left + rstR.right) * 0.5f;
+                                const float ry = (rstR.top + rstR.bottom) * 0.5f;
+                                br->SetColor(rHov ? Rgba(255, 255, 255, 1.0f) : Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
+                                d2dCtx_->DrawLine(D2D1::Point2F(rx - 3.5f, ry - 3.5f), D2D1::Point2F(rx + 3.5f, ry + 3.5f), br.Get(), 1.3f);
+                                d2dCtx_->DrawLine(D2D1::Point2F(rx + 3.5f, ry - 3.5f), D2D1::Point2F(rx - 3.5f, ry + 3.5f), br.Get(), 1.3f);
+                                controls_.push_back({ControlId::SmAppClearIcon, ControlKind::Button, appIdx, rstR, {}, true});
+                                rightCursor = rstR.left - 4.0f;
+                            }
+
+                            const D2D1_RECT_F icoBtnR = D2D1::RectF(rightCursor - 54.0f, y + 8.0f, rightCursor, y + appRowH - 8.0f);
+                            const bool iHov = (hoveredId_ == ControlId::SmAppSetIcon && hoveredSubIdx_ == appIdx);
+                            br->SetColor(Rgba(255, 255, 255, iHov ? 0.14f : 0.07f));
+                            d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(icoBtnR, 13.0f, 13.0f), br.Get());
+                            br->SetColor(app.hasCustomIcon ? Rgba(pal.accentR, pal.accentG, pal.accentB, 0.90f)
+                                                           : Rgba(255, 255, 255, iHov ? 0.22f : 0.12f));
+                            d2dCtx_->DrawRoundedRectangle(D2D1::RoundedRect(icoBtnR, 13.0f, 13.0f), br.Get(), 1.0f);
+                            br->SetColor(app.hasCustomIcon ? Rgba(pal.textR, pal.textG, pal.textB, 0.98f)
+                                                           : Rgba(pal.mutedR, pal.mutedG, pal.mutedB, 1.0f));
+                            d2dCtx_->DrawTextW(L"Icon", 4, fmtChip_.Get(), icoBtnR, br.Get());
+                            controls_.push_back({ControlId::SmAppSetIcon, ControlKind::Button, appIdx, icoBtnR, {}, true});
+                        }
+                        y += appRowH;
+                    }
+
+                    if (hasExpandRow) {
+                        drawRowDividerIfNeeded();
+                        const D2D1_RECT_F expR = D2D1::RectF(contentX + 4.0f, y + 2.0f, contentX + contentW - 4.0f, y + 38.0f);
+                        const bool hov = (hoveredId_ == ControlId::WdgAppShowAll);
+                        if (hov) {
+                            br->SetColor(Rgba(pal.hoverBase, pal.hoverBase, pal.hoverBase, 0.04f));
+                            d2dCtx_->FillRoundedRectangle(D2D1::RoundedRect(expR, 18.0f, 18.0f), br.Get());
+                        }
+                        wchar_t expText[64]{};
+                        if (showAllApps_) swprintf_s(expText, L"Show fewer apps");
+                        else swprintf_s(expText, L"Show more apps (%zu total)", totalMatched);
+                        br->SetColor(Rgba(pal.accentR, pal.accentG, pal.accentB, 1.0f));
+                        d2dCtx_->DrawTextW(expText, static_cast<UINT32>(wcslen(expText)), fmtChip_.Get(), expR, br.Get());
+                        controls_.push_back({ControlId::WdgAppShowAll, ControlKind::Button, 0, expR, {}, true});
+                        y += 40.0f;
+                    }
+                    endGroup();
+                }
+            }
+
+            // Clock & greeting widget card
+            drawHeading(L"Clock and greeting widget");
+            if (!widgetCfg_.clockWidgetEnabled) {
+                beginGroup(58.0f);
+                drawSwitchRow(L"Show clock widget",
+                              L"Display a crisp desktop clock, greeting, and date pinned cleanly to your wallpaper",
+                              ControlId::WdgClockEnabled, widgetCfg_.clockWidgetEnabled);
+                endGroup();
+            } else {
+                beginGroup(58.0f * 2.0f + 48.0f * 7.0f);
+                drawSwitchRow(L"Show clock widget",
+                              L"Display a crisp desktop clock, greeting, and date pinned cleanly to your wallpaper",
+                              ControlId::WdgClockEnabled, widgetCfg_.clockWidgetEnabled);
+                drawSegmentedRow(L"Font style", ControlId::WdgClockFont, kClockFontNames, 3,
+                                 std::clamp(widgetCfg_.clockFontStyle, 0, 2));
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(widgetCfg_.clockScale * 100.0f)));
+                drawSliderRow(L"Clock size", ControlId::WdgClockScale,
+                              NormFromVal(widgetCfg_.clockScale, 0.60f, 1.60f), buf);
+                drawSwitchRow(L"24-hour format", nullptr, ControlId::WdgClock24Hour, widgetCfg_.clock24Hour);
+                drawSwitchRow(L"Show seconds", nullptr, ControlId::WdgClockSeconds, widgetCfg_.clockShowSeconds);
+                drawSwitchRow(L"Show greeting", nullptr, ControlId::WdgClockGreeting, widgetCfg_.clockShowGreeting);
+                drawSwitchRow(L"Show date", nullptr, ControlId::WdgClockDate, widgetCfg_.clockShowDate);
+                drawSwitchRow(L"Show backdrop pill", nullptr, ControlId::WdgClockShowBg, widgetCfg_.clockShowBg);
+                drawActionRow(L"Center on desktop",
+                              L"Reset the clock widget back to the center of your primary screen",
+                              L"Center clock", ControlId::WdgClockCenter);
+                endGroup();
+            }
+
+            // System monitor widget card
+            drawHeading(L"System monitor widget");
+            if (!widgetCfg_.sysMonEnabled) {
+                beginGroup(58.0f);
+                drawSwitchRow(L"Show system monitor",
+                              L"Display live CPU, memory, and battery metrics pinned cleanly to your desktop",
+                              ControlId::WdgSysMonEnabled, widgetCfg_.sysMonEnabled);
+                endGroup();
+            } else {
+                beginGroup(58.0f * 2.0f + 48.0f * 5.0f);
+                drawSwitchRow(L"Show system monitor",
+                              L"Display live CPU, memory, and battery metrics pinned cleanly to your desktop",
+                              ControlId::WdgSysMonEnabled, widgetCfg_.sysMonEnabled);
+                swprintf_s(buf, L"%d%%", static_cast<int>(std::lround(widgetCfg_.sysMonScale * 100.0f)));
+                drawSliderRow(L"Widget size", ControlId::WdgSysMonScale,
+                              NormFromVal(widgetCfg_.sysMonScale, 0.70f, 1.50f), buf);
+                drawSwitchRow(L"Show CPU", nullptr, ControlId::WdgSysMonCpu, widgetCfg_.sysMonShowCpu);
+                drawSwitchRow(L"Show memory", nullptr, ControlId::WdgSysMonRam, widgetCfg_.sysMonShowRam);
+                drawSwitchRow(L"Show battery", nullptr, ControlId::WdgSysMonBattery, widgetCfg_.sysMonShowBattery);
+                drawSwitchRow(L"Show backdrop pill", nullptr, ControlId::WdgSysMonShowBg, widgetCfg_.sysMonShowBg);
+                drawActionRow(L"Reset position",
+                              L"Move the system monitor back to the top-right corner of your primary screen",
+                              L"Reset position", ControlId::WdgSysMonResetPos);
+                endGroup();
+            }
+        }
+
+        drawResetButton(L"Reset Widget defaults", ControlId::WdgReset);
+    } else if (activeTab_ == 4) {
+        // --- TAB 4: CONTEXT MENUS ---
         ContextMenuConfig eff = ctxCfg_;
         if (eff.syncWithMenu) {
             eff.backdrop = menuCfg_.backdrop;
@@ -2163,10 +3008,92 @@ void AppWindow::Render() {
 
             drawResetButton(L"Reset Context Menu defaults", ControlId::CtxReset);
         }
+    } else if (activeTab_ == 5) {
+        // --- TAB 5: WINDOW CORNERS (dwm.exe / uDWM.dll) ---
+        drawHeading(L"DWM Hook Status");
+        beginGroup(44.0f * 2.0f + 58.0f);
+        drawInfoRow(L"dwm.exe corner hook",
+                    dwmBusy_ ? dwmStatusMsg_ : (dwmActive_ ? L"Active inside dwm.exe (live)" : L"Inactive"),
+                    dwmActive_);
+        drawInfoRow(L"uDWM.dll symbols",
+                    dwmSymbolsCached_ ? L"Cached & verified for this Windows build" : L"Auto-downloads from Microsoft Symbol Server",
+                    dwmSymbolsCached_);
+        drawSwitchRow(L"Custom window corner radius",
+                      L"Hooks uDWM.dll inside dwm.exe (requires Administrator UAC once to attach)",
+                      ControlId::CorEnabled, cornersCfg_.enabled);
+        endGroup();
+
+        drawHeading(L"Quick presets");
+        beginGroup(48.0f);
+        int activePreset = -1;
+        if (cornersCfg_.radiusPx == 0) activePreset = 0;
+        else if (cornersCfg_.radiusPx == 6) activePreset = 1;
+        else if (cornersCfg_.radiusPx == 12) activePreset = 2;
+        else if (cornersCfg_.radiusPx == 20) activePreset = 3;
+        drawSegmentedRow(L"Corner style", ControlId::CorPreset, kCornerPresetNames, 4, activePreset);
+        endGroup();
+
+        drawHeading(L"Radius & window state");
+        beginGroup(48.0f * 4.0f);
+        swprintf_s(buf, L"%d px", cornersCfg_.radiusPx);
+        drawSliderRow(L"Window corner radius (Win11 default: 8 px)", ControlId::CorRadius,
+                      NormFromVal(static_cast<float>(cornersCfg_.radiusPx), 0.0f, 32.0f), buf);
+
+        if (cornersCfg_.smallRadiusPx < 0) {
+            swprintf_s(buf, L"Default (4 px)");
+        } else {
+            swprintf_s(buf, L"%d px", cornersCfg_.smallRadiusPx);
+        }
+        drawSliderRow(L"Small corners (menus & flyouts)", ControlId::CorSmallRadius,
+                      NormFromVal(static_cast<float>(cornersCfg_.smallRadiusPx), -1.0f, 20.0f), buf);
+
+        if (cornersCfg_.tooltipRadiusPx < 0) {
+            swprintf_s(buf, L"Default");
+        } else {
+            swprintf_s(buf, L"%d px", cornersCfg_.tooltipRadiusPx);
+        }
+        drawSliderRow(L"Classic tooltips", ControlId::CorTooltipRadius,
+                      NormFromVal(static_cast<float>(cornersCfg_.tooltipRadiusPx), -1.0f, 16.0f), buf);
+
+        drawSegmentedRow(L"Maximized & snapped", ControlId::CorMaxMode, kMaxCornerModeNames, 3,
+                         std::clamp(static_cast<int>(cornersCfg_.roundMaximized), 0, 2));
+        endGroup();
+
+        drawHeading(L"DWM Controls");
+        beginGroup(58.0f * 2.0f);
+        drawActionRow(L"Attach / Reattach to dwm.exe",
+                      L"Resolve uDWM.dll PDB symbols and inject ModernStartDwm.dll into dwm.exe",
+                      dwmBusy_ ? L"Working..." : (dwmActive_ ? L"Reattach" : L"Attach DWM"),
+                      ControlId::CorAttach, !dwmActive_);
+        drawActionRow(L"Unload from dwm.exe",
+                      L"Cleanly unhook uDWM.dll and immediately restore default Windows 11 corners",
+                      L"Unload DWM", ControlId::CorUnload);
+        endGroup();
+
+        drawResetButton(L"Reset Window Corners defaults", ControlId::CorReset);
     } else {
-        // --- TAB 4: SYSTEM ---
+        // --- TAB 6: SYSTEM ---
+        drawHeading(L"Appearance");
+        beginGroup(58.0f);
+        drawSwitchRow(L"Acrylic background", L"Use translucent Acrylic glass behind the ModernStart settings window",
+                      ControlId::SvcAppAcrylicBg, appAcrylicBg_);
+        endGroup();
+
+        drawHeading(L"Updates");
+        beginGroup(58.0f);
+        {
+            const std::wstring updDesc = updateStatusText_.empty()
+                ? (std::wstring(L"Current version ") + kVersionLabelWstr + L" · Check GitHub releases")
+                : updateStatusText_;
+            const wchar_t* updBtn = updateDownloading_ ? L"Downloading..."
+                                  : (updateChecking_ ? L"Checking..."
+                                  : (updateAvailable_ ? L"Install update" : L"Check updates"));
+            drawActionRow(L"GitHub auto-updater", updDesc.c_str(), updBtn, ControlId::SvcCheckUpdate, updateAvailable_);
+        }
+        endGroup();
+
         drawHeading(L"Diagnostics");
-        beginGroup(44.0f * 5.0f);
+        beginGroup(44.0f * 6.0f);
         drawInfoRow(L"Version", kVersionLabelWstr, true);
         drawInfoRow(L"Background service", svcRunning_ ? L"Running (high priority)" : L"Stopped", svcRunning_);
         std::wstring hookStr = L"Inactive";
@@ -2182,6 +3109,7 @@ void AppWindow::Render() {
             }
         }
         drawInfoRow(L"Explorer shell hook", hookStr, shellActive_);
+        drawInfoRow(L"DWM corner hook", dwmActive_ ? L"Active inside dwm.exe" : L"Inactive", dwmActive_);
         drawInfoRow(L"Logon startup task", svcTaskInstalled_ ? L"Registered (ModernStartService)" : L"Not registered", svcTaskInstalled_);
         drawInfoRow(L"Installation", appInstalled_ ? L"Installed in LocalAppData" : L"Portable mode", appInstalled_);
         endGroup();
@@ -2273,6 +3201,10 @@ void AppWindow::HandleControlAction(const HitControl& ctrl, float dipX, bool isD
     bool saveMenu = false;
     bool saveTb = false;
     bool saveCtx = false;
+    bool saveWdg = false;
+    bool saveBar = false;
+    bool savePositions = false;
+    bool saveCorners = false;
     bool applyOs = false;
 
     const float sliderNorm = (ctrl.kind == ControlKind::Slider && ctrl.trackRect.right > ctrl.trackRect.left)
@@ -2283,7 +3215,9 @@ void AppWindow::HandleControlAction(const HitControl& ctrl, float dipX, bool isD
     case ControlId::NavWelcome:
     case ControlId::NavStartMenu:
     case ControlId::NavTaskbar:
+    case ControlId::NavWidgets:
     case ControlId::NavContextMenu:
+    case ControlId::NavCorners:
     case ControlId::NavAdvanced:
         if (!isDrag) SwitchTab(ctrl.subIdx);
         return;
@@ -2413,6 +3347,12 @@ void AppWindow::HandleControlAction(const HitControl& ctrl, float dipX, bool isD
     case ControlId::SmTheme:
         menuCfg_.theme = static_cast<ThemePreset>(std::clamp(ctrl.subIdx, 0, 4));
         saveMenu = true;
+        break;
+    case ControlId::SmAutoTheme:
+        if (!isDrag) {
+            menuCfg_.autoTheme = !menuCfg_.autoTheme;
+            saveMenu = true;
+        }
         break;
     case ControlId::SmBorder:
         menuCfg_.border = static_cast<BorderStyle>(std::clamp(ctrl.subIdx, 0, 3));
@@ -2750,7 +3690,328 @@ void AppWindow::HandleControlAction(const HitControl& ctrl, float dipX, bool isD
         }
         break;
 
+    // Desktop Widgets
+    case ControlId::WdgEnabled:
+        if (!isDrag) { widgetCfg_.enabled = !widgetCfg_.enabled; saveWdg = true; }
+        break;
+    case ControlId::WdgSnapGrid:
+        if (!isDrag) { widgetCfg_.snapToGrid = !widgetCfg_.snapToGrid; saveWdg = true; }
+        break;
+    case ControlId::WdgGridSize:
+        widgetCfg_.gridSizeDip = std::round(ValFromNorm(sliderNorm, 8.0f, 64.0f));
+        saveWdg = true;
+        break;
+    case ControlId::WdgBarSelect:
+        if (!isDrag) { SelectWidgetBar(ctrl.subIdx); }
+        return;
+    case ControlId::WdgBarAdd:
+        if (!isDrag && widgetCfg_.appBarCount < 8) {
+            const int newIdx = widgetCfg_.appBarCount;
+            widgetCfg_.appBarCount += 1;
+            AppBarConfig newBar = AppBarConfig::Defaults(newIdx);
+            newBar.SaveToRegistry(newIdx, true);
+            widgetCfg_.SaveToRegistry(false);
+            SelectWidgetBar(newIdx);
+            ServiceManager::SignalLiveConfigReload(false);
+            ShowToast(L"Added App Bar " + std::to_wstring(newIdx + 1) + L".");
+        }
+        return;
+    case ControlId::WdgBarRemove:
+        if (!isDrag && widgetCfg_.appBarCount > 1 && selectedBarIdx_ > 0) {
+            const int removedNum = selectedBarIdx_ + 1;
+            AppBarConfig::RemoveBarAndShift(selectedBarIdx_, widgetCfg_.appBarCount);
+            widgetCfg_.SaveToRegistry(false);
+            SelectWidgetBar(std::min(selectedBarIdx_, widgetCfg_.appBarCount - 1));
+            ServiceManager::SignalLiveConfigReload(false);
+            ShowToast(L"Removed App Bar " + std::to_wstring(removedNum) + L".");
+        }
+        return;
+    case ControlId::WdgAppsEnabled:
+        if (!isDrag) { barCfg_.enabled = !barCfg_.enabled; saveBar = true; }
+        break;
+    case ControlId::WdgLayout:
+        barCfg_.layout = static_cast<WidgetLayout>(std::clamp(ctrl.subIdx, 0, 2));
+        saveBar = true;
+        break;
+    case ControlId::WdgGridCols:
+        barCfg_.gridColumns = static_cast<int>(std::lround(ValFromNorm(sliderNorm, 2.0f, 6.0f)));
+        saveBar = true;
+        break;
+    case ControlId::WdgSeparate:
+        if (!isDrag) { barCfg_.separateMode = !barCfg_.separateMode; saveBar = true; }
+        break;
+    case ControlId::WdgIconSize:
+        barCfg_.iconSizeDip = std::round(ValFromNorm(sliderNorm, 32.0f, 96.0f));
+        saveBar = true;
+        break;
+    case ControlId::WdgIconSpacing:
+        barCfg_.iconSpacingDip = std::round(ValFromNorm(sliderNorm, 8.0f, 72.0f));
+        saveBar = true;
+        break;
+    case ControlId::WdgIconOpacity:
+        barCfg_.iconOpacity = std::round(ValFromNorm(sliderNorm, 0.30f, 1.00f) * 100.0f) / 100.0f;
+        saveBar = true;
+        break;
+    case ControlId::WdgHoverScale:
+        barCfg_.hoverScale = std::round(ValFromNorm(sliderNorm, 1.00f, 1.30f) * 100.0f) / 100.0f;
+        saveBar = true;
+        break;
+    case ControlId::WdgBackdropStyle:
+        barCfg_.backdropStyle = static_cast<WidgetBackdropStyle>(std::clamp(ctrl.subIdx, 0, 2));
+        saveBar = true;
+        break;
+    case ControlId::WdgBackdropOpacity:
+        barCfg_.backdropOpacity = std::round(ValFromNorm(sliderNorm, 0.15f, 0.90f) * 100.0f) / 100.0f;
+        saveBar = true;
+        break;
+    case ControlId::WdgCornerRadius:
+        barCfg_.cornerRadiusDip = std::round(ValFromNorm(sliderNorm, 0.0f, 32.0f));
+        saveBar = true;
+        break;
+    case ControlId::WdgShowDividers:
+        if (!isDrag) { barCfg_.showDividers = !barCfg_.showDividers; saveBar = true; }
+        break;
+    case ControlId::WdgShadowStyle:
+        barCfg_.shadowStyle = static_cast<WidgetShadowStyle>(std::clamp(ctrl.subIdx, 0, 3));
+        saveBar = true;
+        break;
+    case ControlId::WdgShadowOpacity:
+        barCfg_.shadowOpacity = std::round(ValFromNorm(sliderNorm, 0.00f, 0.85f) * 100.0f) / 100.0f;
+        saveBar = true;
+        break;
+    case ControlId::WdgShadowSoftness:
+        barCfg_.shadowSoftness = std::round(ValFromNorm(sliderNorm, 0.00f, 1.00f) * 100.0f) / 100.0f;
+        saveBar = true;
+        break;
+    case ControlId::WdgShadowOffsetY:
+        barCfg_.shadowOffsetY = std::round(ValFromNorm(sliderNorm, 0.0f, 24.0f));
+        saveBar = true;
+        break;
+    case ControlId::WdgShadowWidth:
+        barCfg_.shadowWidth = std::round(ValFromNorm(sliderNorm, 0.40f, 1.40f) * 100.0f) / 100.0f;
+        saveBar = true;
+        break;
+    case ControlId::WdgShowLabels:
+        if (!isDrag) { barCfg_.showLabels = !barCfg_.showLabels; saveBar = true; }
+        break;
+    case ControlId::WdgLabelSize:
+        barCfg_.labelSizeDip = std::round(ValFromNorm(sliderNorm, 10.0f, 16.0f));
+        saveBar = true;
+        break;
+    case ControlId::WdgLockPos:
+        if (!isDrag) { barCfg_.lockPosition = !barCfg_.lockPosition; saveBar = true; }
+        break;
+    case ControlId::WdgCenterPos:
+        if (!isDrag) {
+            if (barCfg_.separateMode) {
+                AppBarConfig::ClearDetachedPositions(selectedBarIdx_);
+                ServiceManager::SignalLiveConfigReload(false);
+                ShowToast(L"Reset detached icon positions.");
+            } else {
+                const AppBarConfig def = AppBarConfig::Defaults(selectedBarIdx_);
+                barCfg_.posXPct = def.posXPct;
+                barCfg_.posYPct = def.posYPct;
+                AppBarConfig::SavePositionToRegistry(selectedBarIdx_, barCfg_.posXPct, barCfg_.posYPct);
+                ServiceManager::SignalLiveConfigReload(false);
+                ShowToast(L"Centered App Bar " + std::to_wstring(selectedBarIdx_ + 1) + L".");
+            }
+            Render();
+        }
+        return;
+    case ControlId::WdgAppFilter:
+        if (!isDrag) { appFilterFocused_ = true; Render(); }
+        return;
+    case ControlId::WdgAppFilterClear:
+        if (!isDrag) { appFilterQuery_.clear(); appFilterFocused_ = true; Render(); }
+        return;
+    case ControlId::WdgAppToggle:
+        if (!isDrag) ToggleWidgetApp(ctrl.subIdx);
+        return;
+    case ControlId::WdgAppMoveUp:
+        if (!isDrag) MoveWidgetApp(ctrl.subIdx, -1);
+        return;
+    case ControlId::WdgAppMoveDown:
+        if (!isDrag) MoveWidgetApp(ctrl.subIdx, +1);
+        return;
+    case ControlId::WdgAppShowAll:
+        if (!isDrag) { showAllApps_ = !showAllApps_; Render(); }
+        return;
+    case ControlId::WdgAppClear:
+        if (!isDrag) ClearAllWidgetApps();
+        return;
+    case ControlId::WdgClockEnabled:
+        if (!isDrag) { widgetCfg_.clockWidgetEnabled = !widgetCfg_.clockWidgetEnabled; saveWdg = true; }
+        break;
+    case ControlId::WdgClockFont:
+        widgetCfg_.clockFontStyle = std::clamp(ctrl.subIdx, 0, 2);
+        saveWdg = true;
+        break;
+    case ControlId::WdgClockScale:
+        widgetCfg_.clockScale = std::round(ValFromNorm(sliderNorm, 0.60f, 1.60f) * 100.0f) / 100.0f;
+        saveWdg = true;
+        break;
+    case ControlId::WdgClock24Hour:
+        if (!isDrag) { widgetCfg_.clock24Hour = !widgetCfg_.clock24Hour; saveWdg = true; }
+        break;
+    case ControlId::WdgClockSeconds:
+        if (!isDrag) { widgetCfg_.clockShowSeconds = !widgetCfg_.clockShowSeconds; saveWdg = true; }
+        break;
+    case ControlId::WdgClockGreeting:
+        if (!isDrag) { widgetCfg_.clockShowGreeting = !widgetCfg_.clockShowGreeting; saveWdg = true; }
+        break;
+    case ControlId::WdgClockDate:
+        if (!isDrag) { widgetCfg_.clockShowDate = !widgetCfg_.clockShowDate; saveWdg = true; }
+        break;
+    case ControlId::WdgClockShowBg:
+        if (!isDrag) { widgetCfg_.clockShowBg = !widgetCfg_.clockShowBg; saveWdg = true; }
+        break;
+    case ControlId::WdgClockCenter:
+        if (!isDrag) {
+            widgetCfg_.clockPosXPct = 0.50f;
+            widgetCfg_.clockPosYPct = 0.48f;
+            WidgetConfig::SaveClockPositionToRegistry(widgetCfg_.clockPosXPct, widgetCfg_.clockPosYPct);
+            ServiceManager::SignalLiveConfigReload(false);
+            ShowToast(L"Centered clock widget.");
+            Render();
+        }
+        return;
+    case ControlId::WdgSysMonEnabled:
+        if (!isDrag) { widgetCfg_.sysMonEnabled = !widgetCfg_.sysMonEnabled; saveWdg = true; }
+        break;
+    case ControlId::WdgSysMonScale:
+        widgetCfg_.sysMonScale = std::round(ValFromNorm(sliderNorm, 0.70f, 1.50f) * 100.0f) / 100.0f;
+        saveWdg = true;
+        break;
+    case ControlId::WdgSysMonCpu:
+        if (!isDrag) { widgetCfg_.sysMonShowCpu = !widgetCfg_.sysMonShowCpu; saveWdg = true; }
+        break;
+    case ControlId::WdgSysMonRam:
+        if (!isDrag) { widgetCfg_.sysMonShowRam = !widgetCfg_.sysMonShowRam; saveWdg = true; }
+        break;
+    case ControlId::WdgSysMonBattery:
+        if (!isDrag) { widgetCfg_.sysMonShowBattery = !widgetCfg_.sysMonShowBattery; saveWdg = true; }
+        break;
+    case ControlId::WdgSysMonShowBg:
+        if (!isDrag) { widgetCfg_.sysMonShowBg = !widgetCfg_.sysMonShowBg; saveWdg = true; }
+        break;
+    case ControlId::WdgSysMonResetPos:
+        if (!isDrag) {
+            widgetCfg_.sysMonPosXPct = 0.88f;
+            widgetCfg_.sysMonPosYPct = 0.14f;
+            WidgetConfig::SaveSysMonPositionToRegistry(widgetCfg_.sysMonPosXPct, widgetCfg_.sysMonPosYPct);
+            ServiceManager::SignalLiveConfigReload(false);
+            ShowToast(L"Reset system monitor position.");
+            Render();
+        }
+        return;
+    case ControlId::WdgReset:
+        if (!isDrag) {
+            widgetCfg_ = WidgetConfig::Defaults();
+            barCfg_ = AppBarConfig::Defaults(selectedBarIdx_);
+            AppBarConfig::ClearDetachedPositions(selectedBarIdx_);
+            saveWdg = true;
+            saveBar = true;
+            savePositions = true;
+            ShowToast(L"Reset Widget defaults.");
+        }
+        break;
+
+    // Window Corners (dwm.exe) Controls
+    case ControlId::CorEnabled:
+        if (!isDrag) {
+            cornersCfg_.enabled = !cornersCfg_.enabled;
+            cornersCfg_.SaveToRegistry();
+            StartAnimTimer();
+            if (cornersCfg_.enabled) {
+                if (DwmCornerManager::IsDwmHookActive()) {
+                    DwmCornerManager::SyncConfigAndNotify(cornersCfg_);
+                    ShowToast(L"Window corner radius enabled.");
+                } else {
+                    StartDwmAction(true);
+                }
+            } else {
+                DwmCornerManager::SyncConfigAndNotify(cornersCfg_);
+                if (DwmCornerManager::IsDwmHookActive()) {
+                    StartDwmAction(false);
+                } else {
+                    ShowToast(L"Window corner radius disabled.");
+                }
+            }
+            Render();
+        }
+        return;
+    case ControlId::CorPreset:
+        if (!isDrag) {
+            if (ctrl.subIdx == 0) { cornersCfg_.radiusPx = 0; cornersCfg_.smallRadiusPx = 0; }
+            else if (ctrl.subIdx == 1) { cornersCfg_.radiusPx = 6; cornersCfg_.smallRadiusPx = 4; }
+            else if (ctrl.subIdx == 2) { cornersCfg_.radiusPx = 12; cornersCfg_.smallRadiusPx = 6; }
+            else if (ctrl.subIdx == 3) { cornersCfg_.radiusPx = 20; cornersCfg_.smallRadiusPx = 10; }
+            saveCorners = true;
+            ShowToast(L"Applied window corner preset.");
+        }
+        break;
+    case ControlId::CorRadius:
+        cornersCfg_.radiusPx = static_cast<int>(std::lround(ValFromNorm(sliderNorm, 0.0f, 32.0f)));
+        saveCorners = true;
+        break;
+    case ControlId::CorSmallRadius:
+        cornersCfg_.smallRadiusPx = static_cast<int>(std::lround(ValFromNorm(sliderNorm, -1.0f, 20.0f)));
+        saveCorners = true;
+        break;
+    case ControlId::CorTooltipRadius:
+        cornersCfg_.tooltipRadiusPx = static_cast<int>(std::lround(ValFromNorm(sliderNorm, -1.0f, 16.0f)));
+        saveCorners = true;
+        break;
+    case ControlId::CorMaxMode:
+        if (!isDrag) {
+            cornersCfg_.roundMaximized = static_cast<MaximizedCornerMode>(std::clamp(ctrl.subIdx, 0, 2));
+            saveCorners = true;
+        }
+        break;
+    case ControlId::CorAttach:
+        if (!isDrag) {
+            cornersCfg_.enabled = true;
+            cornersCfg_.SaveToRegistry();
+            StartDwmAction(true);
+        }
+        return;
+    case ControlId::CorUnload:
+        if (!isDrag) {
+            cornersCfg_.enabled = false;
+            cornersCfg_.SaveToRegistry();
+            DwmCornerManager::SyncConfigAndNotify(cornersCfg_);
+            StartDwmAction(false);
+        }
+        return;
+    case ControlId::CorReset:
+        if (!isDrag) {
+            const bool wasEnabled = cornersCfg_.enabled;
+            cornersCfg_ = WindowCornersConfig::Defaults();
+            cornersCfg_.enabled = wasEnabled;
+            saveCorners = true;
+            ShowToast(L"Reset Window Corners defaults.");
+        }
+        break;
+
     // System Controls
+    case ControlId::SvcAppAcrylicBg:
+        if (!isDrag) {
+            appAcrylicBg_ = !appAcrylicBg_;
+            SaveAppPrefs();
+            ApplyWindowAttributes();
+            StartAnimTimer();
+            Render();
+        }
+        return;
+    case ControlId::SvcCheckUpdate:
+        if (!isDrag) {
+            if (updateAvailable_) {
+                StartUpdateDownload();
+            } else {
+                StartUpdateCheck(true);
+            }
+        }
+        return;
     case ControlId::SvcExport:
         if (!isDrag) ExportSettingsToIni();
         return;
@@ -2824,8 +4085,8 @@ void AppWindow::HandleControlAction(const HitControl& ctrl, float dipX, bool isD
         return;
     }
 
-    if (saveMenu || saveTb || saveCtx) {
-        CommitChanges(saveMenu, saveTb, saveCtx, applyOs, !isDrag || isRelease);
+    if (saveMenu || saveTb || saveCtx || saveWdg || saveBar || saveCorners) {
+        CommitChanges(saveMenu, saveTb, saveCtx, applyOs, !isDrag || isRelease, saveWdg, saveBar, savePositions, saveCorners);
         Render();
     }
 }
@@ -2938,6 +4199,81 @@ LRESULT AppWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         SwitchTab(static_cast<int>(wParam));
         return 0;
 
+    case WM_APP_UPDATE_CHECK_DONE: {
+        ServiceManager::UpdateCheckResult res;
+        {
+            std::lock_guard<std::mutex> lock(updateMutex_);
+            res = std::move(pendingUpdateResult_);
+        }
+        updateChecking_ = false;
+        if (res.success) {
+            updateAvailable_ = res.updateAvailable;
+            updateLatestVer_ = res.latestVersion;
+            updateDownloadUrl_ = res.downloadUrl;
+            if (res.updateAvailable) {
+                updateStatusText_ = L"Update available: " + res.latestVersion + L" (installed " + kVersionLabelWstr + L")";
+                ShowToast(L"Update available: " + res.latestVersion);
+            } else {
+                updateStatusText_ = L"Up to date (" + std::wstring(kVersionLabelWstr) + L")";
+                if (updateUserInitiated_) {
+                    ShowToast(L"ModernStart is up to date.");
+                }
+            }
+        } else {
+            updateAvailable_ = false;
+            updateStatusText_ = res.errorMessage.empty() ? L"Could not check GitHub releases." : res.errorMessage;
+            if (updateUserInitiated_) {
+                ShowToast(updateStatusText_);
+            }
+        }
+        Render();
+        return 0;
+    }
+
+    case WM_APP_UPDATE_DL_DONE: {
+        bool ok = false;
+        std::wstring err;
+        {
+            std::lock_guard<std::mutex> lock(updateMutex_);
+            ok = pendingDownloadOk_;
+            err = std::move(pendingDownloadErr_);
+        }
+        updateDownloading_ = false;
+        if (ok) {
+            updateStatusText_ = L"Launching installer for " + updateLatestVer_ + L"...";
+            Render();
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        } else {
+            updateStatusText_ = err.empty() ? L"Failed to download update." : err;
+            ShowToast(updateStatusText_);
+            Render();
+        }
+        return 0;
+    }
+
+    case WM_APP_DWM_ACTION_DONE: {
+        bool ok = false;
+        bool wasInject = false;
+        std::wstring dwmMsg;
+        {
+            std::lock_guard<std::mutex> lock(dwmMutex_);
+            ok = pendingDwmOk_;
+            wasInject = pendingDwmInject_;
+            dwmMsg = std::move(pendingDwmMsg_);
+        }
+        dwmBusy_ = false;
+        dwmStatusMsg_.clear();
+        if (wasInject && !ok) {
+            cornersCfg_.enabled = false;
+            cornersCfg_.SaveToRegistry();
+            StartAnimTimer();
+        }
+        RefreshLiveStatus();
+        ShowToast(dwmMsg);
+        Render();
+        return 0;
+    }
+
     case WM_TIMER:
         if (wParam == kAnimTimerId) {
             StepAnimations();
@@ -2964,7 +4300,7 @@ LRESULT AppWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     }
 
     case WM_CHAR:
-        if (activeTab_ == 1 && appFilterFocused_) {
+        if ((activeTab_ == 1 || activeTab_ == 3) && appFilterFocused_) {
             const wchar_t ch = static_cast<wchar_t>(wParam);
             if (ch == L'\b') {
                 if (!appFilterQuery_.empty()) {
@@ -2981,7 +4317,7 @@ LRESULT AppWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_KEYDOWN: {
         const bool ctrlDown = ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
-        if (activeTab_ == 1 && appFilterFocused_) {
+        if ((activeTab_ == 1 || activeTab_ == 3) && appFilterFocused_) {
             if (wParam == VK_ESCAPE) {
                 appFilterQuery_.clear();
                 appFilterFocused_ = false;
@@ -2996,14 +4332,14 @@ LRESULT AppWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return 0;
             }
         }
-        if (ctrlDown && wParam >= '1' && wParam <= '5') {
+        if (ctrlDown && wParam >= '1' && wParam <= '6') {
             SwitchTab(static_cast<int>(wParam - '1'));
             return 0;
         }
         if (wParam == VK_F5) {
             RefreshLiveStatus(true);
             tbCfg_.SyncSystemSettingsFromOS();
-            if (activeTab_ == 1) LoadInstalledApps(true);
+            if (activeTab_ == 1 || activeTab_ == 3) LoadInstalledApps(true);
             ShowToast(L"Refreshed shell status.");
             Render();
             return 0;
@@ -3076,7 +4412,8 @@ LRESULT AppWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         const float dipY = ToDip(GET_Y_LPARAM(lParam));
         HitControl hit{};
         if (HitTest(dipX, dipY, hit)) {
-            if (hit.id != ControlId::SmAppFilter && hit.id != ControlId::SmAppFilterClear && appFilterFocused_) {
+            if (hit.id != ControlId::SmAppFilter && hit.id != ControlId::SmAppFilterClear &&
+                hit.id != ControlId::WdgAppFilter && hit.id != ControlId::WdgAppFilterClear && appFilterFocused_) {
                 appFilterFocused_ = false;
             }
             if (hit.kind == ControlKind::Slider) {
@@ -3101,10 +4438,15 @@ LRESULT AppWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (draggingSlider_ != ControlId::None) {
             const bool isMenu = (draggingSlider_ >= ControlId::SmOpacity && draggingSlider_ <= ControlId::SmPinnedCount);
             const bool isCtx = (draggingSlider_ == ControlId::CtxOpacity || draggingSlider_ == ControlId::CtxHoverRadius);
-            const bool isTb = (!isMenu && !isCtx);
+            const bool isWdgGlobal = (draggingSlider_ == ControlId::WdgGridSize ||
+                                      draggingSlider_ == ControlId::WdgClockScale ||
+                                      draggingSlider_ == ControlId::WdgSysMonScale);
+            const bool isWdgBar = (!isWdgGlobal && draggingSlider_ >= ControlId::WdgEnabled && draggingSlider_ <= ControlId::WdgReset);
+            const bool isCorners = (draggingSlider_ >= ControlId::CorEnabled && draggingSlider_ <= ControlId::CorReset);
+            const bool isTb = (!isMenu && !isCtx && !isWdgGlobal && !isWdgBar && !isCorners);
             draggingSlider_ = ControlId::None;
             if (msg == WM_LBUTTONUP) ReleaseCapture();
-            CommitChanges(isMenu, isTb, isCtx, false, true);
+            CommitChanges(isMenu, isTb, isCtx, false, true, isWdgGlobal, isWdgBar, false, isCorners);
             Render();
         }
         return 0;

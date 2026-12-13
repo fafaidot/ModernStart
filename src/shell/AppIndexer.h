@@ -52,7 +52,8 @@ struct AppEntry {
     std::wstring categoryLabel; // e.g. L"App" or L"Settings"
     std::wstring keywordsLower;
     std::wstring parsingName;   // AUMID or file path
-    std::wstring targetUri;     // Used for Settings (ms-settings:...)
+    std::wstring targetUri;     // Used for Settings (ms-settings:... or system tool/cpl/msc)
+    std::wstring targetArgs;    // Optional command-line arguments for system tools/cpl
     std::wstring customIconPath;// Optional user-selected icon file (.png/.ico/.jpg/.exe)
     UniquePidl pidl;
     uint32_t usageCount = 0;
@@ -61,6 +62,8 @@ struct AppEntry {
     bool demoted = false;
     bool iconRefreshPending = false;
     IconBitmapData icon;
+    bool hiResIconRefreshPending = false;
+    IconBitmapData hiResIcon;
 };
 
 struct MatchSpan {
@@ -100,12 +103,17 @@ public:
 
     SearchResponse Search(const std::wstring& query, size_t maxResults = 7, bool includeFiles = true) const;
     std::vector<SearchHit> GetPinnedOrFrequentApps(size_t maxCount = 6) const;
+    std::vector<SearchHit> GetAppsByRegistrySubkey(const wchar_t* subkeyName, size_t maxCount = 12) const;
     bool ReloadPinnedFromRegistry();
     bool TogglePin(uint32_t entryId);
     bool IsPinned(uint32_t entryId) const;
 
     // Copies icon pixel buffer if loaded; queues high-priority extraction if not yet loaded.
     bool GetOrRequestIcon(uint32_t entryId, IconBitmapData& outIcon) const;
+
+    // Copies high-resolution (up to 256x256) icon pixel buffer if loaded;
+    // queues high-priority hi-res extraction if not yet loaded.
+    bool GetOrRequestHiResIcon(uint32_t entryId, IconBitmapData& outIcon) const;
 
     bool LaunchEntry(uint32_t entryId, bool runAsAdmin = false);
     bool OpenEntryLocation(uint32_t entryId) const;
@@ -133,7 +141,7 @@ private:
     void LoadPinnedApps(std::vector<std::shared_ptr<AppEntry>>& entries);
     void LoadCustomIcons(std::vector<std::shared_ptr<AppEntry>>& entries);
     void IncrementUsageCount(const std::wstring& key);
-    bool ExtractIconForEntry(const AppEntry& entry, IconBitmapData& outIcon) const;
+    bool ExtractIconForEntry(const AppEntry& entry, IconBitmapData& outIcon, int targetSizePx = 72) const;
 
     HWND notifyHwnd_ = nullptr;
     HANDLE wakeEvent_ = nullptr;
@@ -148,6 +156,7 @@ private:
     mutable std::mutex iconQueueMutex_;
     mutable std::condition_variable iconQueueCv_;
     mutable std::deque<uint32_t> priorityIconQueue_;
+    mutable std::deque<uint32_t> priorityHiResIconQueue_;
     std::atomic<bool> iconQueueDirty_{false};
 
     std::thread indexThread_;
