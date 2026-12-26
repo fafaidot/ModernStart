@@ -214,7 +214,9 @@ private:
     void ToggleVolumeExpanded();
     void RefreshVolumeAudioLists();
     float ComputeVolumeTargetHeightDip() const;
+    float GetVolumeCornerRadiusDip(float hDip) const;
     void PositionVolumeWindow();
+    ID2D1Bitmap1* GetOrCreateExeIconBitmap(const std::wstring& exePath);
 
     void DrawMagnifier(ID2D1DeviceContext* dc, D2D1_POINT_2F center, float radius, ID2D1Brush* brush);
     void DrawCloseIcon(ID2D1DeviceContext* dc, D2D1_POINT_2F center, float halfSize, ID2D1Brush* brush);
@@ -335,6 +337,8 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> rowCatFont_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> powerFont_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> propSectionFont_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fluentIconFont_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fluentIconSmallFont_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> propSmallFont_;
 
     AppIndexer indexer_;
@@ -470,6 +474,7 @@ private:
     int volumeAnchorBottomPx_ = 0;
     std::vector<AudioDeviceItem> volumeDevices_;
     std::vector<AudioSessionItem> volumeSessions_;
+    std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap1>> volumeAppIconCache_;
 
     static constexpr UINT_PTR kAnimTimerId = 1;
     static constexpr UINT_PTR kCrashGuardTimerId = 2;

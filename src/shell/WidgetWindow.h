@@ -118,6 +118,7 @@ private:
     bool globalEnabled_ = false;
     bool snapToGrid_ = true;
     float gridSizeDip_ = 16.0f;
+    bool squircle_ = false;
     AppBarConfig config_{};
     std::vector<SearchHit> items_;
     std::vector<D2D1_RECT_F> itemRects_;

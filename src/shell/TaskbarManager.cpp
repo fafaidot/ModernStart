@@ -7,6 +7,7 @@
 #include <mmsystem.h>
 #include <roapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <winstring.h>
 #include <wrl/implements.h>
 #include <wrl/wrappers/corewrappers.h>

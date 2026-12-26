@@ -17,6 +17,7 @@ struct AudioSessionItem {
     DWORD pid = 0;
     bool isSystemSounds = false;
     std::wstring name;
+    std::wstring exePath;
     float volume = 1.0f;
     float displayVolume = 1.0f;
     bool muted = false;

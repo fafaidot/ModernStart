@@ -54,7 +54,7 @@ struct AppEntry {
     std::wstring parsingName;   // AUMID or file path
     std::wstring targetUri;     // Used for Settings (ms-settings:... or system tool/cpl/msc)
     std::wstring targetArgs;    // Optional command-line arguments for system tools/cpl
-    std::wstring customIconPath;// Optional user-selected icon file (.png/.ico/.jpg/.exe)
+    std::wstring customIconPath;// Optional user-selected icon file (.svg/.png/.ico/.jpg/.exe)
     UniquePidl pidl;
     uint32_t usageCount = 0;
     bool pinned = false;

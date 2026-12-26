@@ -47,39 +47,44 @@ struct ScopedComInit {
     }
 };
 
-std::wstring FriendlyNameFromPid(DWORD pid) {
-    if (pid == 0) return L"System Sounds";
+std::wstring ExePathFromPid(DWORD pid) {
+    if (pid == 0) return {};
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return L"App #" + std::to_wstring(pid);
-
+    if (!hProc) return {};
     wchar_t path[MAX_PATH]{};
     DWORD len = MAX_PATH;
-    std::wstring name;
+    std::wstring full;
     if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
-        std::wstring full(path, len);
-        const size_t slash = full.find_last_of(L"\\/");
-        std::wstring base = (slash != std::wstring::npos) ? full.substr(slash + 1) : full;
+        full.assign(path, len);
+    }
+    CloseHandle(hProc);
+    return full;
+}
+
+std::wstring FriendlyNameFromPid(DWORD pid, const std::wstring& exePath) {
+    if (pid == 0) return L"System Sounds";
+    if (!exePath.empty()) {
+        const size_t slash = exePath.find_last_of(L"\\/");
+        std::wstring base = (slash != std::wstring::npos) ? exePath.substr(slash + 1) : exePath;
         const size_t dot = base.find_last_of(L'.');
         if (dot != std::wstring::npos) base = base.substr(0, dot);
         if (!base.empty()) {
             base[0] = static_cast<wchar_t>(std::towupper(base[0]));
-            name = base;
+            return base;
         }
     }
-    CloseHandle(hProc);
-    return name.empty() ? (L"App #" + std::to_wstring(pid)) : name;
+    return L"App #" + std::to_wstring(pid);
 }
 
-std::wstring CleanSessionDisplayName(const wchar_t* rawName, DWORD pid, bool isSystemSounds) {
+std::wstring CleanSessionDisplayName(const wchar_t* rawName, DWORD pid, bool isSystemSounds, const std::wstring& exePath) {
     if (isSystemSounds) return L"System Sounds";
     if (rawName && rawName[0] != L'\0') {
         std::wstring s(rawName);
-        // Ignore indirect resource strings like "@%SystemRoot%\System32\AudioSrv.Dll,-202"
         if (s[0] != L'@') {
             return s;
         }
     }
-    return FriendlyNameFromPid(pid);
+    return FriendlyNameFromPid(pid, exePath);
 }
 
 } // namespace
@@ -196,8 +201,8 @@ std::vector<AudioDeviceItem> AudioController::EnumerateOutputDevices() {
         out.push_back(std::move(item));
     }
 
+    // Keep a stable order by device name so selecting an output never jumps it to the top
     std::stable_sort(out.begin(), out.end(), [](const AudioDeviceItem& a, const AudioDeviceItem& b) {
-        if (a.isDefault != b.isDefault) return a.isDefault > b.isDefault;
         return a.name < b.name;
     });
     return out;
@@ -291,15 +296,17 @@ std::vector<AudioSessionItem> AudioController::EnumerateAppSessions() {
             seenPids[pid] = out.size();
         }
 
+        const std::wstring exePath = isSys ? std::wstring() : ExePathFromPid(pid);
         LPWSTR dispName = nullptr;
         ctrl->GetDisplayName(&dispName);
-        std::wstring friendly = CleanSessionDisplayName(dispName, pid, isSys);
+        std::wstring friendly = CleanSessionDisplayName(dispName, pid, isSys, exePath);
         if (dispName) CoTaskMemFree(dispName);
 
         AudioSessionItem item;
         item.pid = pid;
         item.isSystemSounds = isSys;
         item.name = std::move(friendly);
+        item.exePath = exePath;
         item.volume = std::clamp(level, 0.0f, 1.0f);
         item.displayVolume = item.volume;
         item.muted = (muted != FALSE);

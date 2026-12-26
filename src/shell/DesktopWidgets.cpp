@@ -1,4 +1,5 @@
 #include "shell/DesktopWidgets.h"
+#include "common/SquircleGeometry.h"
 
 #include "common/Protocol.h"
 
@@ -683,10 +684,10 @@ void DesktopWidgets::RenderClock(const std::wstring& greeting,
         const float rad = std::min(20.0f * s, minDim * 0.5f);
 
         if (config_.clockShowBg) {
-            br->SetColor(D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, 0.58f));
-            dcTarget_->FillRoundedRectangle(D2D1::RoundedRect(cardR, rad, rad), br.Get());
-            br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
-            dcTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cardR, rad, rad), br.Get(), 1.0f);
+            FillAndStrokeWidgetShape(
+                dcTarget_.Get(), d2dFactory_.Get(), cardR, rad, config_.squircle, br.Get(),
+                D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, 0.58f),
+                D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), 1.0f);
         } else {
             // Invisible alpha=1/255 hit rect so dragging & right-clicking work anywhere on the widget.
             br->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f / 255.0f));
@@ -938,10 +939,10 @@ void DesktopWidgets::RenderSysMon() {
 
         if (config_.sysMonShowBg) {
             const float bgAlpha = 0.62f;
-            br->SetColor(D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, bgAlpha));
-            dcTarget_->FillRoundedRectangle(D2D1::RoundedRect(pillR, rad, rad), br.Get());
-            br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
-            dcTarget_->DrawRoundedRectangle(D2D1::RoundedRect(pillR, rad, rad), br.Get(), 1.0f);
+            FillAndStrokeWidgetShape(
+                dcTarget_.Get(), d2dFactory_.Get(), pillR, rad, config_.squircle, br.Get(),
+                D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, bgAlpha),
+                D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), 1.0f);
         } else {
             // Invisible alpha=1/255 hit rect so dragging & right-clicking work anywhere on the widget.
             br->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f / 255.0f));

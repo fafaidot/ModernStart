@@ -1,4 +1,5 @@
 #include "shell/WidgetWindow.h"
+#include "common/SquircleGeometry.h"
 
 #include "common/Protocol.h"
 
@@ -272,6 +273,7 @@ bool WidgetWindow::Create(HINSTANCE hInstance, AppIndexer* indexer, int barIdx) 
     globalEnabled_ = globalCfg.enabled;
     snapToGrid_ = globalCfg.snapToGrid;
     gridSizeDip_ = globalCfg.gridSizeDip;
+    squircle_ = globalCfg.squircle;
     config_.LoadFromRegistry(barIdx_);
 
     WNDCLASSEXW wc{};
@@ -330,6 +332,7 @@ void WidgetWindow::ReloadConfig() {
     globalEnabled_ = globalCfg.enabled;
     snapToGrid_ = globalCfg.snapToGrid;
     gridSizeDip_ = globalCfg.gridSizeDip;
+    squircle_ = globalCfg.squircle;
     config_.LoadFromRegistry(barIdx_);
     EnsureLabelFormat();
     RefreshItems(true);
@@ -889,10 +892,10 @@ void WidgetWindow::DrawSingleItem(size_t itemIdx, const D2D1_RECT_F& baseR, floa
             baseR.bottom + lastPad_.labelAreaH + tilePadY);
         const float minDim = std::min(tileR.right - tileR.left, tileR.bottom - tileR.top);
         const float rad = std::min(config_.cornerRadiusDip, minDim * 0.5f);
-        br->SetColor(D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, config_.backdropOpacity));
-        dcTarget_->FillRoundedRectangle(D2D1::RoundedRect(tileR, rad, rad), br);
-        br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f + clampedT * 0.16f));
-        dcTarget_->DrawRoundedRectangle(D2D1::RoundedRect(tileR, rad, rad), br, 1.0f);
+        FillAndStrokeWidgetShape(
+            dcTarget_.Get(), d2dFactory_.Get(), tileR, rad, squircle_, br,
+            D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, config_.backdropOpacity),
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f + clampedT * 0.16f), 1.0f);
     }
 
     // Nearly-invisible alpha=1/255 hit target so clicks inside transparent cutouts of icons never fall through
@@ -909,7 +912,7 @@ void WidgetWindow::DrawSingleItem(size_t itemIdx, const D2D1_RECT_F& baseR, floa
     // Editable multi-stop soft radial shadow
     DrawItemShadow(baseR, scale, liftY);
 
-    // Icon bitmap with hover opacity crisp-up
+    // Icon bitmap with hover opacity crisp-up (optionally clipped to a continuous squircle)
     const float icoAlpha = std::clamp(config_.iconOpacity + (1.0f - config_.iconOpacity) * clampedT, 0.0f, 1.0f);
     int bmpPx = 0;
     if (ID2D1Bitmap* ico = GetIconBitmap(items_[itemIdx].entryId, targetIconPx, bmpPx)) {
@@ -917,10 +920,28 @@ void WidgetWindow::DrawSingleItem(size_t itemIdx, const D2D1_RECT_F& baseR, floa
         const D2D1_BITMAP_INTERPOLATION_MODE interp = isPixelExact
             ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
             : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> sqGeo;
+        Microsoft::WRL::ComPtr<ID2D1Layer> sqLayer;
+        const bool clipSquircle = squircle_ &&
+            CreateSquircleGeometry(d2dFactory_.Get(), drawR, (drawR.right - drawR.left) * 0.24f, sqGeo) &&
+            SUCCEEDED(dcTarget_->CreateLayer(nullptr, sqLayer.GetAddressOf()));
+
+        if (clipSquircle) {
+            dcTarget_->PushLayer(
+                D2D1::LayerParameters(drawR, sqGeo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
+                sqLayer.Get());
+        }
         dcTarget_->DrawBitmap(ico, drawR, icoAlpha, interp);
+        if (clipSquircle) {
+            dcTarget_->PopLayer();
+        }
     } else if (br) {
-        br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * icoAlpha));
-        dcTarget_->FillRoundedRectangle(D2D1::RoundedRect(drawR, 14.0f, 14.0f), br);
+        FillAndStrokeWidgetShape(
+            dcTarget_.Get(), d2dFactory_.Get(), drawR,
+            squircle_ ? ((drawR.right - drawR.left) * 0.24f) : 14.0f, squircle_, br,
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f * icoAlpha),
+            D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f), 0.0f);
     }
 
     // Optional app label
@@ -976,10 +997,10 @@ void WidgetWindow::RenderLayered() {
             std::min(winHeightDip_ - 2.0f, maxB + kPillPadY));
         const float minDim = std::min(pillR.right - pillR.left, pillR.bottom - pillR.top);
         const float rad = std::min(config_.cornerRadiusDip, minDim * 0.5f);
-        br->SetColor(D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, config_.backdropOpacity));
-        dcTarget_->FillRoundedRectangle(D2D1::RoundedRect(pillR, rad, rad), br.Get());
-        br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
-        dcTarget_->DrawRoundedRectangle(D2D1::RoundedRect(pillR, rad, rad), br.Get(), 1.0f);
+        FillAndStrokeWidgetShape(
+            dcTarget_.Get(), d2dFactory_.Get(), pillR, rad, squircle_, br.Get(),
+            D2D1::ColorF(12.0f / 255.0f, 13.0f / 255.0f, 16.0f / 255.0f, config_.backdropOpacity),
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), 1.0f);
 
         if (config_.showDividers && config_.layout != WidgetLayout::Grid && itemRects_.size() > 1) {
             br->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f));

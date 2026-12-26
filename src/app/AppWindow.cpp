@@ -431,7 +431,7 @@ void AppWindow::PickCustomIconForApp(int appIndex) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"Icons and Images (*.png;*.ico;*.jpg;*.bmp;*.exe)\0*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.dll\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"Icons and Images (*.svg;*.png;*.ico;*.jpg;*.bmp;*.exe)\0*.svg;*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.webp;*.exe;*.dll\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrTitle = L"Choose custom app icon";
@@ -1074,6 +1074,7 @@ void AppWindow::StepAnimations() {
         case ControlId::SmSearchFiles: outVal = menuCfg_.searchFiles; return true;
         case ControlId::WdgEnabled: outVal = widgetCfg_.enabled; return true;
         case ControlId::WdgSnapGrid: outVal = widgetCfg_.snapToGrid; return true;
+        case ControlId::WdgSquircle: outVal = widgetCfg_.squircle; return true;
         case ControlId::WdgAppsEnabled: outVal = barCfg_.enabled; return true;
         case ControlId::WdgSeparate: outVal = barCfg_.separateMode; return true;
         case ControlId::WdgShowDividers: outVal = barCfg_.showDividers; return true;
@@ -2492,7 +2493,7 @@ void AppWindow::Render() {
         drawResetButton(L"Reset Taskbar defaults", ControlId::TbReset);
     } else if (activeTab_ == 3) {
         // --- TAB 3: WIDGETS ---
-        beginGroup(widgetCfg_.enabled ? (widgetCfg_.snapToGrid ? (58.0f * 2.0f + 48.0f) : 58.0f * 2.0f) : 58.0f);
+        beginGroup(widgetCfg_.enabled ? (widgetCfg_.snapToGrid ? (58.0f * 3.0f + 48.0f) : 58.0f * 3.0f) : 58.0f);
         drawSwitchRow(L"Desktop widgets",
                       L"Display floating ModernStart widgets pinned cleanly to your Windows desktop.",
                       ControlId::WdgEnabled, widgetCfg_.enabled);
@@ -2505,6 +2506,9 @@ void AppWindow::Render() {
                 drawSliderRow(L"Grid size", ControlId::WdgGridSize,
                               NormFromVal(widgetCfg_.gridSizeDip, 8.0f, 64.0f), buf);
             }
+            drawSwitchRow(L"Squircle icons & cards",
+                          L"Clip widget app icons and backdrops into smooth continuous squircles",
+                          ControlId::WdgSquircle, widgetCfg_.squircle);
         }
         endGroup();
 
@@ -3700,6 +3704,9 @@ void AppWindow::HandleControlAction(const HitControl& ctrl, float dipX, bool isD
     case ControlId::WdgGridSize:
         widgetCfg_.gridSizeDip = std::round(ValFromNorm(sliderNorm, 8.0f, 64.0f));
         saveWdg = true;
+        break;
+    case ControlId::WdgSquircle:
+        if (!isDrag) { widgetCfg_.squircle = !widgetCfg_.squircle; saveWdg = true; }
         break;
     case ControlId::WdgBarSelect:
         if (!isDrag) { SelectWidgetBar(ctrl.subIdx); }

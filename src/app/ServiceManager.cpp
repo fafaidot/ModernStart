@@ -241,12 +241,16 @@ struct ServiceLoopState {
     UINT msgTaskbarCreated = 0;
     DWORD lastExplorerPid = 0;
     std::deque<ULONGLONG> recentInjectTicks;
-    bool pausedForCrashLoop = false;
+    ULONGLONG pausedUntilTick = 0;
     HANDLE stopEvent = nullptr;
 };
 
 void EnsureShellInjectedForService(ServiceLoopState& st, bool isExplorerRestart) {
     if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) return;
+
+    // Wait until Shell_TrayWnd actually exists and is visible before injecting (critical at Windows logon)
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray || !IsWindowVisible(tray)) return;
 
     const DWORD curPid = FindExplorerPid();
     if (curPid == 0) return;
@@ -255,34 +259,44 @@ void EnsureShellInjectedForService(ServiceLoopState& st, bool isExplorerRestart)
     st.lastExplorerPid = curPid;
 
     if (ServiceManager::IsShellActive()) {
+        st.recentInjectTicks.clear();
+        st.pausedUntilTick = 0;
         return;
     }
 
     if (pidChanged || isExplorerRestart) {
-        // Wait briefly for the newly started explorer.exe Shell_TrayWnd to initialize.
         for (int i = 0; i < 20; ++i) {
             if (st.stopEvent && WaitForSingleObject(st.stopEvent, 0) == WAIT_OBJECT_0) return;
-            if (FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr) break;
+            HWND t = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (t != nullptr && IsWindowVisible(t)) break;
             Sleep(150);
         }
-        Sleep(400);
+        Sleep(500);
     }
 
     if (ServiceManager::IsShellActive()) {
+        st.recentInjectTicks.clear();
+        st.pausedUntilTick = 0;
         return;
     }
 
-    // Protect against infinite rapid crash-loops (3+ re-injects within 30s).
+    // Protect against rapid crash-loops with a 15-second cooldown instead of permanently pausing the watchdog.
     const ULONGLONG now = GetTickCount64();
+    if (st.pausedUntilTick != 0 && now < st.pausedUntilTick) {
+        return;
+    }
+    st.pausedUntilTick = 0;
+
     while (!st.recentInjectTicks.empty() && (now - st.recentInjectTicks.front()) > 30000ULL) {
         st.recentInjectTicks.pop_front();
     }
-    if (st.recentInjectTicks.size() >= 3) {
-        st.pausedForCrashLoop = true;
+    if (st.recentInjectTicks.size() >= 4) {
+        st.pausedUntilTick = now + 15000ULL;
+        st.recentInjectTicks.clear();
         return;
     }
 
-    // Clear stale CrashGuardPending on clean Explorer restart so ModernStart reopens automatically.
+    // Clear stale CrashGuardPending on clean boot / Explorer restart so ModernStart attaches automatically.
     CrashGuardState::MarkInitStable();
 
     if (FileExists(st.dllPath)) {
@@ -299,14 +313,13 @@ LRESULT CALLBACK ServiceHiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return TRUE;
     }
     if (st && st->msgTaskbarCreated != 0 && msg == st->msgTaskbarCreated) {
-        st->pausedForCrashLoop = false;
+        st->pausedUntilTick = 0;
+        st->recentInjectTicks.clear();
         EnsureShellInjectedForService(*st, true);
         return 0;
     }
     if (st && msg == WM_TIMER && wParam == 1) {
-        if (!st->pausedForCrashLoop) {
-            EnsureShellInjectedForService(*st, false);
-        }
+        EnsureShellInjectedForService(*st, false);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -415,17 +428,15 @@ bool ServiceManager::InjectShellDll(const std::wstring& dllPath) {
         return false;
     }
 
-    WaitForSingleObject(hThread, 5000);
-    DWORD exitCode = 0;
-    GetExitCodeThread(hThread, &exitCode);
+    const DWORD waitRes = WaitForSingleObject(hThread, 8000);
     CloseHandle(hThread);
 
-    VirtualFreeEx(hProc, remoteBuf, 0, MEM_RELEASE);
+    if (waitRes == WAIT_OBJECT_0) {
+        VirtualFreeEx(hProc, remoteBuf, 0, MEM_RELEASE);
+    }
     CloseHandle(hProc);
 
-    if (exitCode == 0) return false;
-
-    for (int i = 0; i < 25; ++i) {
+    for (int i = 0; i < 40; ++i) {
         if (IsShellActive()) return true;
         Sleep(50);
     }
@@ -670,9 +681,10 @@ bool ServiceManager::UninstallApp(std::wstring* outStatus) {
     UnloadShellDll();
     Sleep(150);
 
-    // Remove scheduled task
+    // Remove scheduled tasks
     const std::wstring delCmd = L"schtasks.exe /Delete /TN \"" + std::wstring(kServiceTaskName) + L"\" /F";
     RunHiddenProcessWait(delCmd, 5000);
+    RunHiddenProcessWait(L"schtasks.exe /Delete /TN \"ModernStartDwmAutoAttach\" /F", 5000);
 
     // Remove Run values
     HKEY hRun = nullptr;
@@ -824,11 +836,20 @@ int ServiceManager::RunServiceLoop() {
     state.msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     state.stopEvent = hStopEvent;
 
-    // Wait up to 20s at Windows logon for explorer.exe / Shell_TrayWnd to come up.
-    for (int i = 0; i < 100; ++i) {
+    // Wait up to 45s at Windows logon for Shell_TrayWnd to be created and visible before first inject.
+    bool trayReady = false;
+    for (int i = 0; i < 225; ++i) {
         if (hStopEvent && WaitForSingleObject(hStopEvent, 0) == WAIT_OBJECT_0) break;
-        if (FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr || FindExplorerPid() != 0) break;
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (tray != nullptr && IsWindowVisible(tray)) {
+            trayReady = true;
+            break;
+        }
         Sleep(200);
+    }
+    if (trayReady && (!hStopEvent || WaitForSingleObject(hStopEvent, 0) != WAIT_OBJECT_0)) {
+        // Give Windows 11 XAML taskbar a brief settle window after first paint at logon.
+        Sleep(1200);
     }
 
     WNDCLASSEXW wc{};

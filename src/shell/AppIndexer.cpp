@@ -3,6 +3,10 @@
 #include "common/Protocol.h"
 
 #include <commoncontrols.h>
+#include <d2d1_3.h>
+#include <d2d1svg.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <propkey.h>
 #include <propvarutil.h>
 #include <shellapi.h>
@@ -922,6 +926,145 @@ void AppIndexer::IncrementUsageCount(const std::wstring& key) {
 
 namespace {
 
+bool HasSvgExtension(const std::wstring& filePath) {
+    if (filePath.size() < 4) return false;
+    const std::wstring ext = ToLower(filePath.substr(filePath.size() - 4));
+    return ext == L".svg";
+}
+
+bool TryDecodeCustomSvgD2d(const std::wstring& filePath, UINT targetSize, IconBitmapData& outIcon) {
+    if (targetSize == 0) return false;
+
+    Microsoft::WRL::ComPtr<IStream> stream;
+    if (FAILED(SHCreateStreamOnFileEx(filePath.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE,
+                                      0, FALSE, nullptr, &stream)) || !stream) {
+        return false;
+    }
+
+    D2D1_FACTORY_OPTIONS factoryOpts{};
+    Microsoft::WRL::ComPtr<ID2D1Factory6> d2dFactory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory6),
+                                 &factoryOpts, reinterpret_cast<void**>(d2dFactory.GetAddressOf()))) || !d2dFactory) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                 &d3dDevice, nullptr, nullptr)) || !d3dDevice) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+    if (FAILED(d3dDevice.As(&dxgiDevice)) || !dxgiDevice) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1Device5> d2dDevice;
+    if (FAILED(d2dFactory->CreateDevice(dxgiDevice.Get(), &d2dDevice)) || !d2dDevice) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext5> d2dCtx;
+    if (FAILED(d2dDevice->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dCtx)) || !d2dCtx) {
+        return false;
+    }
+
+    const float dim = static_cast<float>(targetSize);
+    Microsoft::WRL::ComPtr<ID2D1SvgDocument> svgDoc;
+    if (FAILED(d2dCtx->CreateSvgDocument(stream.Get(), D2D1::SizeF(dim, dim), &svgDoc)) || !svgDoc) {
+        return false;
+    }
+
+    // Normalize root <svg> sizing so icons of any intrinsic size (16px, 24px, 512px, or viewBox-only)
+    // scale cleanly, centered, and aspect-ratio-preserved into the target canvas.
+    Microsoft::WRL::ComPtr<ID2D1SvgElement> root;
+    svgDoc->GetRoot(&root);
+    if (root) {
+        D2D1_SVG_VIEWBOX vb{};
+        const bool hasViewBox = root->IsAttributeSpecified(L"viewBox") &&
+            SUCCEEDED(root->GetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &vb, sizeof(vb))) &&
+            vb.width > 0.0f && vb.height > 0.0f;
+
+        if (!hasViewBox) {
+            D2D1_SVG_LENGTH wLen{};
+            D2D1_SVG_LENGTH hLen{};
+            const bool hasW = root->IsAttributeSpecified(L"width") &&
+                SUCCEEDED(root->GetAttributeValue(L"width", &wLen)) &&
+                wLen.units != D2D1_SVG_LENGTH_UNITS_PERCENTAGE && wLen.value > 0.0f;
+            const bool hasH = root->IsAttributeSpecified(L"height") &&
+                SUCCEEDED(root->GetAttributeValue(L"height", &hLen)) &&
+                hLen.units != D2D1_SVG_LENGTH_UNITS_PERCENTAGE && hLen.value > 0.0f;
+            if (hasW && hasH) {
+                D2D1_SVG_VIEWBOX synth{0.0f, 0.0f, wLen.value, hLen.value};
+                root->SetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &synth, sizeof(synth));
+            }
+        }
+
+        if (root->IsAttributeSpecified(L"width")) {
+            root->RemoveAttribute(L"width");
+        }
+        if (root->IsAttributeSpecified(L"height")) {
+            root->RemoveAttribute(L"height");
+        }
+        D2D1_SVG_PRESERVE_ASPECT_RATIO par{};
+        par.defer = FALSE;
+        par.align = D2D1_SVG_ASPECT_ALIGN_X_MID_Y_MID;
+        par.meetOrSlice = D2D1_SVG_ASPECT_SCALING_MEET;
+        root->SetAttributeValue(L"preserveAspectRatio", D2D1_SVG_ATTRIBUTE_POD_TYPE_PRESERVE_ASPECT_RATIO, &par, sizeof(par));
+    }
+    svgDoc->SetViewportSize(D2D1::SizeF(dim, dim));
+
+    const D2D1_BITMAP_PROPERTIES1 targetProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> targetBmp;
+    if (FAILED(d2dCtx->CreateBitmap(D2D1::SizeU(targetSize, targetSize), nullptr, 0, &targetProps, &targetBmp)) || !targetBmp) {
+        return false;
+    }
+
+    d2dCtx->SetTarget(targetBmp.Get());
+    d2dCtx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    d2dCtx->BeginDraw();
+    d2dCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    d2dCtx->DrawSvgDocument(svgDoc.Get());
+    const HRESULT drawHr = d2dCtx->EndDraw();
+    d2dCtx->SetTarget(nullptr);
+    if (FAILED(drawHr)) {
+        return false;
+    }
+
+    const D2D1_BITMAP_PROPERTIES1 stagingProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> stagingBmp;
+    if (FAILED(d2dCtx->CreateBitmap(D2D1::SizeU(targetSize, targetSize), nullptr, 0, &stagingProps, &stagingBmp)) || !stagingBmp) {
+        return false;
+    }
+    if (FAILED(stagingBmp->CopyFromBitmap(nullptr, targetBmp.Get(), nullptr))) {
+        return false;
+    }
+
+    D2D1_MAPPED_RECT mapped{};
+    if (FAILED(stagingBmp->Map(D2D1_MAP_OPTIONS_READ, &mapped)) || !mapped.bits) {
+        return false;
+    }
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(targetSize) * static_cast<size_t>(targetSize) * 4);
+    const size_t rowBytes = static_cast<size_t>(targetSize) * 4;
+    for (UINT y = 0; y < targetSize; ++y) {
+        memcpy(&pixels[static_cast<size_t>(y) * rowBytes],
+               mapped.bits + static_cast<size_t>(y) * mapped.pitch,
+               rowBytes);
+    }
+    stagingBmp->Unmap();
+
+    outIcon.width = static_cast<int>(targetSize);
+    outIcon.height = static_cast<int>(targetSize);
+    outIcon.bgraPremul = std::move(pixels);
+    return true;
+}
+
 bool TryDecodeCustomImageWic(const std::wstring& filePath, UINT targetSize, IconBitmapData& outIcon) {
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) {
@@ -1030,6 +1173,10 @@ bool AppIndexer::ExtractIconForEntry(const AppEntry& entry, IconBitmapData& outI
     const int clampedSize = std::clamp(targetSizePx, 16, 512);
     IShellItem* item = nullptr;
     if (!entry.customIconPath.empty()) {
+        if (HasSvgExtension(entry.customIconPath) &&
+            TryDecodeCustomSvgD2d(entry.customIconPath, static_cast<UINT>(clampedSize), outIcon)) {
+            return true;
+        }
         if (TryDecodeCustomImageWic(entry.customIconPath, static_cast<UINT>(clampedSize), outIcon)) {
             return true;
         }

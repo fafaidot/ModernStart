@@ -197,6 +197,7 @@ struct WidgetConfig {
     bool lockPosition = false;      // Lock Clock & System Monitor positions
     bool snapToGrid = true;         // Snap moving widgets to desktop grid
     float gridSizeDip = 16.0f;      // 8.0f .. 64.0f grid step when dragging
+    bool squircle = false;          // Continuous squircle corners on widget cards/tiles/pills
 
     // Clock & Greeting Widget
     bool clockWidgetEnabled = false;

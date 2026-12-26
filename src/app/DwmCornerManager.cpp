@@ -387,6 +387,119 @@ DWORD FindSessionDwmPid() {
     return bestPid;
 }
 
+constexpr wchar_t kDwmAutoAttachTaskName[] = L"ModernStartDwmAutoAttach";
+
+bool RunHiddenSchtasks(const std::wstring& args, DWORD timeoutMs = 8000) {
+    std::wstring cmd = L"schtasks.exe " + args;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    const DWORD w = WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD code = 1;
+    if (w == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &code);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (w == WAIT_OBJECT_0 && code == 0);
+}
+
+bool IsDwmAutoAttachTaskRegistered() {
+    return RunHiddenSchtasks(L"/Query /TN \"" + std::wstring(kDwmAutoAttachTaskName) + L"\"", 4000);
+}
+
+std::wstring XmlEscapeDwm(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size() + 16);
+    for (wchar_t c : in) {
+        switch (c) {
+        case L'&':  out += L"&amp;"; break;
+        case L'<':  out += L"&lt;"; break;
+        case L'>':  out += L"&gt;"; break;
+        case L'"':  out += L"&quot;"; break;
+        case L'\'': out += L"&apos;"; break;
+        default:    out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+bool RegisterDwmAutoAttachTask() {
+    std::wstring exePath = ServiceManager::GetInstallDir() + L"\\" + kModernStartExeName;
+    if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        exePath = ServiceManager::GetExePath();
+    }
+    std::wstring workDir = exePath;
+    const size_t slash = workDir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) workDir.resize(slash);
+
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    const std::wstring xmlPath = std::wstring(tmpDir) + L"ModernStartDwmTask.xml";
+
+    const std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo>\r\n"
+        L"    <Description>ModernStart elevated DWM window corners auto-attach</Description>\r\n"
+        L"  </RegistrationInfo>\r\n"
+        L"  <Triggers>\r\n"
+        L"    <LogonTrigger>\r\n"
+        L"      <Enabled>true</Enabled>\r\n"
+        L"    </LogonTrigger>\r\n"
+        L"  </Triggers>\r\n"
+        L"  <Principals>\r\n"
+        L"    <Principal id=\"Author\">\r\n"
+        L"      <LogonType>InteractiveToken</LogonType>\r\n"
+        L"      <RunLevel>HighestAvailable</RunLevel>\r\n"
+        L"    </Principal>\r\n"
+        L"  </Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n"
+        L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <Hidden>true</Hidden>\r\n"
+        L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n"
+        L"    <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\r\n"
+        L"    <Priority>5</Priority>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\">\r\n"
+        L"    <Exec>\r\n"
+        L"      <Command>" + XmlEscapeDwm(exePath) + L"</Command>\r\n"
+        L"      <Arguments>--dwm-inject</Arguments>\r\n"
+        L"      <WorkingDirectory>" + XmlEscapeDwm(workDir) + L"</WorkingDirectory>\r\n"
+        L"    </Exec>\r\n"
+        L"  </Actions>\r\n"
+        L"</Task>\r\n";
+
+    HANDLE hFile = CreateFileW(xmlPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    const WORD bom = 0xFEFF;
+    DWORD written = 0;
+    WriteFile(hFile, &bom, sizeof(bom), &written, nullptr);
+    WriteFile(hFile, xml.data(), static_cast<DWORD>(xml.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(hFile);
+
+    const bool ok = RunHiddenSchtasks(
+        L"/Create /TN \"" + std::wstring(kDwmAutoAttachTaskName) + L"\" /XML \"" + xmlPath + L"\" /F", 10000);
+    DeleteFileW(xmlPath.c_str());
+    return ok;
+}
+
+void DeleteDwmAutoAttachTask() {
+    RunHiddenSchtasks(L"/Delete /TN \"" + std::wstring(kDwmAutoAttachTaskName) + L"\" /F", 5000);
+}
+
 bool LaunchElevatedSelfAndWait(const wchar_t* args, DWORD* outExitCode) {
     const std::wstring exePath = ServiceManager::GetExePath();
     SHELLEXECUTEINFOW sei{};
@@ -636,6 +749,14 @@ bool DwmCornerManager::InjectDwmDll(const WindowCornersConfig& cfg, bool allowEl
     }
 
     if (!IsProcessElevated()) {
+        // Prefer running the already-approved elevated Scheduled Task (zero UAC prompt).
+        if (IsDwmAutoAttachTaskRegistered() &&
+            RunHiddenSchtasks(L"/Run /TN \"" + std::wstring(kDwmAutoAttachTaskName) + L"\"", 5000)) {
+            for (int i = 0; i < 80; ++i) {
+                if (IsDwmHookActive()) return true;
+                Sleep(75);
+            }
+        }
         if (!allowElevation) {
             if (outError) *outError = L"Administrator privileges are required to attach to dwm.exe";
             return false;
@@ -777,14 +898,25 @@ bool DwmCornerManager::UnloadDwmDll(bool allowElevation, std::wstring* outError)
 }
 
 int DwmCornerManager::RunElevatedInject() {
+    // Wait briefly at Windows logon for dwm.exe and Shell_TrayWnd to be ready
+    for (int i = 0; i < 120; ++i) {
+        if (FindSessionDwmPid() != 0 && FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr) break;
+        Sleep(200);
+    }
+
     WindowCornersConfig cfg{};
     cfg.LoadFromRegistry();
     cfg.enabled = true;
     std::wstring err;
-    return InjectDwmDll(cfg, false, &err) ? 0 : 1;
+    const bool ok = InjectDwmDll(cfg, false, &err);
+    if (ok) {
+        RegisterDwmAutoAttachTask();
+    }
+    return ok ? 0 : 1;
 }
 
 int DwmCornerManager::RunElevatedUnload() {
+    DeleteDwmAutoAttachTask();
     std::wstring err;
     return UnloadDwmDll(false, &err) ? 0 : 1;
 }

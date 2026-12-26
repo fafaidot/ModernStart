@@ -640,6 +640,7 @@ bool WidgetConfig::LoadFromRegistry() {
     lockPosition = (QueryDwordOr(hKey, L"LockPosition", lockPosition ? 1 : 0) != 0);
     snapToGrid = (QueryDwordOr(hKey, L"SnapToGrid", snapToGrid ? 1 : 0) != 0);
     gridSizeDip = static_cast<float>(QueryDwordOr(hKey, L"GridSizeDip", 16));
+    squircle = (QueryDwordOr(hKey, L"Squircle", squircle ? 1 : 0) != 0);
 
     clockWidgetEnabled = (QueryDwordOr(hKey, L"ClockEnabled", clockWidgetEnabled ? 1 : 0) != 0);
     clock24Hour = (QueryDwordOr(hKey, L"Clock24Hour", clock24Hour ? 1 : 0) != 0);
@@ -679,6 +680,7 @@ bool WidgetConfig::SaveToRegistry(bool savePositions) const {
     WriteDword(hKey, L"BarCount", static_cast<DWORD>(copy.appBarCount));
     WriteDword(hKey, L"SnapToGrid", copy.snapToGrid ? 1UL : 0UL);
     WriteDword(hKey, L"GridSizeDip", static_cast<DWORD>(std::lround(copy.gridSizeDip)));
+    WriteDword(hKey, L"Squircle", copy.squircle ? 1UL : 0UL);
 
     WriteDword(hKey, L"ClockEnabled", copy.clockWidgetEnabled ? 1UL : 0UL);
     WriteDword(hKey, L"Clock24Hour", copy.clock24Hour ? 1UL : 0UL);

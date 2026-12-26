@@ -145,6 +145,7 @@ private:
         WdgEnabled,
         WdgSnapGrid,
         WdgGridSize,
+        WdgSquircle,
         WdgBarSelect,
         WdgBarAdd,
         WdgBarRemove,
